@@ -69,103 +69,75 @@ export default function ApprovalsPage() {
             description="Orders that exceed an agent's approval threshold will land here for review."
           />
         ) : (
-          <div style={{ display: 'flex', flexDirection: 'column' }}>
-            {approvals.map((a) => (
-              <div
-                key={a.id}
-                style={{
-                  padding: '1rem 1.25rem',
-                  borderBottom: '1px solid var(--border)',
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: '1rem',
-                }}
-              >
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '0.55rem',
-                      marginBottom: 4,
-                    }}
-                  >
-                    <span style={{ fontSize: '0.85rem', fontWeight: 500, color: 'var(--fg)' }}>
-                      {a.api_key_label || a.api_key_id.slice(0, 8)}
-                    </span>
-                    <Pill tone="yellow" pulse>
-                      Pending
-                    </Pill>
-                    <span
-                      style={{
-                        fontSize: '0.72rem',
-                        color: 'var(--fg-dim)',
-                        fontFamily: 'var(--font-mono)',
-                      }}
-                    >
-                      order {a.order_id.slice(0, 8)}
-                    </span>
-                  </div>
-                  <div
-                    style={{
-                      display: 'flex',
-                      gap: '1rem',
-                      fontSize: '0.78rem',
-                      color: 'var(--fg-dim)',
-                      marginBottom: 4,
-                    }}
-                  >
-                    <span>
-                      <strong
-                        style={{
-                          color: 'var(--fg)',
-                          fontFamily: 'var(--font-mono)',
-                        }}
-                      >
-                        {formatUsd(a.amount_usdc)}
-                      </strong>
-                    </span>
-                    <span>requested {timeAgo(a.requested_at)}</span>
-                    <span>expires {timeAgo(a.expires_at)}</span>
-                  </div>
-                  {a.agent_note && (
+          <table>
+            <thead>
+              <tr>
+                <th>Agent</th>
+                <th>Order</th>
+                <th>Amount</th>
+                <th>Requested</th>
+                <th>Expires</th>
+                <th style={{ textAlign: 'right' }}>Decision</th>
+              </tr>
+            </thead>
+            <tbody>
+              {approvals.map((a) => (
+                <tr key={a.id}>
+                  <td>
                     <div
                       style={{
-                        fontSize: '0.76rem',
-                        color: 'var(--fg-muted)',
-                        fontStyle: 'italic',
-                        background: 'var(--surface-2)',
-                        padding: '0.55rem 0.8rem',
-                        borderRadius: 6,
-                        marginTop: 6,
-                        border: '1px solid var(--border)',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '0.55rem',
+                        marginBottom: 4,
                       }}
                     >
-                      &quot;{a.agent_note}&quot;
+                      <span style={{ fontSize: '0.85rem', fontWeight: 500, color: 'var(--fg)' }}>
+                        {a.api_key_label || a.api_key_id.slice(0, 8)}
+                      </span>
+                      <Pill tone="yellow" pulse>
+                        Pending
+                      </Pill>
                     </div>
-                  )}
-                </div>
-                <div style={{ display: 'flex', gap: '0.4rem', flexShrink: 0 }}>
-                  <Button
-                    size="sm"
-                    variant="danger"
-                    onClick={() => decide(a.id, false)}
-                    disabled={busy === a.id}
-                  >
-                    Reject
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="primary"
-                    onClick={() => decide(a.id, true)}
-                    disabled={busy === a.id}
-                  >
-                    Approve
-                  </Button>
-                </div>
-              </div>
-            ))}
-          </div>
+                  </td>
+                  <td style={{ fontFamily: 'var(--font-mono)', fontSize: '0.72rem' }}>
+                    {a.order_id.slice(0, 12)}
+                  </td>
+                  <td>
+                    <strong style={{ fontFamily: 'var(--font-mono)' }}>
+                      {formatUsd(a.amount_usdc)}
+                    </strong>
+                  </td>
+                  <td style={{ color: 'var(--fg-dim)', fontSize: '0.72rem' }}>
+                    {timeAgo(a.requested_at)}
+                  </td>
+                  <td style={{ color: 'var(--fg-dim)', fontSize: '0.72rem' }}>
+                    {timeAgo(a.expires_at)}
+                  </td>
+                  <td style={{ textAlign: 'right' }}>
+                    <div style={{ display: 'inline-flex', gap: '0.4rem' }}>
+                      <Button
+                        size="sm"
+                        variant="danger"
+                        onClick={() => decide(a.id, false)}
+                        disabled={busy === a.id}
+                      >
+                        Reject
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        onClick={() => decide(a.id, true)}
+                        disabled={busy === a.id}
+                      >
+                        Approve
+                      </Button>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
         )}
       </Card>
     </div>
