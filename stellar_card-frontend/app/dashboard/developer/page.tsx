@@ -17,6 +17,7 @@ import { useToast } from '../_ui/Toast';
 import { fetchWebhookDeliveries, sendTestWebhook } from '../_lib/api';
 import type { WebhookDelivery } from '../_lib/types';
 import { timeAgo } from '../_lib/format';
+import { MerchantSandbox } from './MerchantSandbox';
 
 export default function DeveloperPage() {
   const toast = useToast();
@@ -62,6 +63,8 @@ export default function DeveloperPage() {
         title="Developer"
         subtitle="Webhook delivery log, send a test webhook, and grab integration snippets."
       />
+
+      <MerchantSandbox />
 
       <Card title="Send a test webhook">
         <div style={{ display: 'flex', flexDirection: 'column', gap: '0.8rem' }}>
