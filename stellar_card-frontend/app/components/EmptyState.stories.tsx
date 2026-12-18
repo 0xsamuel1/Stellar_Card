@@ -50,3 +50,53 @@ export const WithIcon: Story = {
     description: 'Upload documents to get started.',
   },
 };
+
+/** Orders empty state used on /dashboard/orders when the list is empty. */
+export const OrdersEmptyState: Story = {
+  args: {
+    icon: (
+      <svg width="32" height="32" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+        <path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z" />
+        <polyline points="3.27 6.96 12 12.01 20.73 6.96" />
+        <line x1="12" y1="22.08" x2="12" y2="12" />
+      </svg>
+    ),
+    title: 'No orders found',
+    description:
+      'Orders appear here the moment an agent creates one — live over SSE. Create a test order to get started.',
+    action: (
+      <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', justifyContent: 'center' }}>
+        <button
+          type="button"
+          style={{
+            padding: '0.5rem 0.85rem',
+            borderRadius: 6,
+            background: 'var(--green-muted)',
+            color: 'var(--green)',
+            border: '1px solid var(--green-border)',
+            cursor: 'pointer',
+            fontSize: '0.75rem',
+            fontWeight: 600,
+          }}
+        >
+          Create Order
+        </button>
+        <button
+          type="button"
+          style={{
+            padding: '0.5rem 0.85rem',
+            borderRadius: 6,
+            background: 'var(--surface)',
+            color: 'var(--fg)',
+            border: '1px solid var(--border)',
+            cursor: 'pointer',
+            fontSize: '0.75rem',
+            fontWeight: 600,
+          }}
+        >
+          View Documentation
+        </button>
+      </div>
+    ),
+  },
+};

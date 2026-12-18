@@ -1,5 +1,8 @@
 import type { Meta, StoryObj } from '@storybook/react-vite';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { render, screen, fireEvent, waitFor, cleanup } from '@testing-library/react';
 import { CopyCodeBlock } from './CopyCodeBlock';
+import { CopyButton } from './CopyButton';
 
 const meta: Meta<typeof CopyCodeBlock> = {
   title: 'Components/CopyCodeBlock',
@@ -60,3 +63,39 @@ export const LongCode: Story = {
     maxHeight: 300,
   },
 };
+
+// -- CopyButton unit tests (Issue #863) ----------------------------------------
+
+describe('CopyButton', () => {
+  const writeText = vi.fn().mockResolvedValue(undefined);
+
+  beforeEach(() => {
+    writeText.mockClear();
+    Object.assign(navigator, { clipboard: { writeText } });
+  });
+
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it('copies the full un-truncated value to the clipboard', async () => {
+    const full = 'a'.repeat(80);
+    render(<CopyButton value={full} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Copy' }));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(full));
+  });
+
+  it('shows the Copied to clipboard tooltip for 1.5s with aria-live', async () => {
+    vi.useFakeTimers();
+    render(<CopyButton value="xyz" />);
+    fireEvent.click(screen.getByRole('button', { name: 'Copy' }));
+    await vi.advanceTimersByTimeAsync(0);
+    const tip = screen.getByRole('status');
+    expect(tip).toHaveTextContent('Copied to clipboard');
+    expect(tip).toHaveAttribute('aria-live', 'polite');
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(screen.queryByRole('status')).toBeNull();
+    vi.useRealTimers();
+  });
+});
