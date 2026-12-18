@@ -155,6 +155,13 @@ export async function rejectOrder(id: string, decision_note?: string): Promise<v
   if (!res.ok) throw new Error(`reject failed: ${res.status}`);
 }
 
+export async function approveOrders(ids: string[]): Promise<{ failedIds: string[] }> {
+  const results = await Promise.allSettled(ids.map((id) => approveOrder(id)));
+  return {
+    failedIds: results.flatMap((result, index) =>
+      result.status === 'rejected' ? [ids[index]] : [],
+    ),
+  };
 /** Queue a failed order for fulfillment retry. */
 export async function retryOrderFulfillment(id: string): Promise<void> {
   const res = await fetch(`${API_BASE}/dashboard/orders/${id}/retry`, {

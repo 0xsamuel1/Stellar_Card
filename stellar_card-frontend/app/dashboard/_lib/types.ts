@@ -52,6 +52,10 @@ export interface Order {
   card_brand: string | null;
   api_key_id: string;
   api_key_label: string | null;
+  /** Optional backend risk classification; amount policy is used when absent. */
+  risk_level?: 'low' | 'medium' | 'high' | string | null;
+  requested_by_user_id?: string | null;
+  requested_by_email?: string | null;
 }
 
 export interface ApprovalRequest {
