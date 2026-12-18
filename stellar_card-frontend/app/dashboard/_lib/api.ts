@@ -155,6 +155,15 @@ export async function rejectOrder(id: string, decision_note?: string): Promise<v
   if (!res.ok) throw new Error(`reject failed: ${res.status}`);
 }
 
+export async function approveOrders(ids: string[]): Promise<{ failedIds: string[] }> {
+  const results = await Promise.allSettled(ids.map((id) => approveOrder(id)));
+  return {
+    failedIds: results.flatMap((result, index) =>
+      result.status === 'rejected' ? [ids[index]] : [],
+    ),
+  };
+}
+
 // ── Phase 3 endpoints ────────────────────────────────────────────────────────
 
 export async function fetchMerchants(): Promise<{ merchants: EnabledMerchant[] }> {
