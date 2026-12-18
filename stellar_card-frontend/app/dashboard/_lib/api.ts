@@ -155,6 +155,24 @@ export async function rejectOrder(id: string, decision_note?: string): Promise<v
   if (!res.ok) throw new Error(`reject failed: ${res.status}`);
 }
 
+/** Queue a failed order for fulfillment retry. */
+export async function retryOrderFulfillment(id: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/dashboard/orders/${id}/retry`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+  });
+  if (!res.ok) {
+    let detail = '';
+    try {
+      const body = await res.json();
+      detail = body?.message || body?.error || '';
+    } catch {
+      /* ignore */
+    }
+    throw new Error(detail || `retry failed: ${res.status}`);
+  }
+}
+
 // ── Phase 3 endpoints ────────────────────────────────────────────────────────
 
 export async function fetchMerchants(): Promise<{ merchants: EnabledMerchant[] }> {
