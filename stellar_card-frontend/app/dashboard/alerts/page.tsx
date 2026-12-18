@@ -94,7 +94,9 @@ export default function AlertsPage() {
   }, [toast]);
 
   useEffect(() => {
-    void reload();
+    /* eslint-disable react-hooks/set-state-in-effect -- initial data fetch */
+    reload();
+    /* eslint-enable react-hooks/set-state-in-effect */
   }, [reload]);
 
   const { systemRules, userRules } = useMemo(() => {
@@ -177,6 +179,51 @@ export default function AlertsPage() {
             }}
           />
         )}
+      </Card>
+
+      <Card title="Agent spend limit notifications">
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+          <p style={{ margin: 0, color: 'var(--fg-dim)', fontSize: '0.76rem', lineHeight: 1.5 }}>
+            Get an email or webhook notification before an agent exhausts its configured spend
+            limit. These thresholds are independent from approval rules.
+          </p>
+          {userRules.filter((rule) => rule.kind === 'agent_balance_low').length === 0 ? (
+            <EmptyState
+              title="No spend-limit notifications"
+              description="Create an agent balance alert to start receiving threshold notifications."
+              cta={
+                perms.can('alert:write') ? (
+                  <Button variant="primary" onClick={() => setCreateOpen(true)}>
+                    + Add threshold
+                  </Button>
+                ) : undefined
+              }
+            />
+          ) : (
+            <div style={{ display: 'grid', gap: '0.5rem' }}>
+              {userRules
+                .filter((rule) => rule.kind === 'agent_balance_low')
+                .map((rule) => (
+                  <div
+                    key={rule.id}
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      border: '1px solid var(--border)',
+                      borderRadius: 8,
+                      padding: '0.7rem 0.8rem',
+                    }}
+                  >
+                    <span>{rule.name}</span>
+                    <Pill tone={rule.enabled ? 'green' : 'neutral'}>
+                      {rule.enabled ? 'Enabled' : 'Paused'}
+                    </Pill>
+                  </div>
+                ))}
+            </div>
+          )}
+        </div>
       </Card>
 
       {isPlatformOwner && (
@@ -326,12 +373,15 @@ function RuleRow({
   onSavedNotify: () => Promise<void>;
 }) {
   const toast = useToast();
+  const [now] = useState(() => Date.now());
   const [emailDraft, setEmailDraft] = useState(rule.notify_email ?? '');
   const [webhookDraft, setWebhookDraft] = useState(rule.notify_webhook_url ?? '');
 
   useEffect(() => {
+    /* eslint-disable react-hooks/set-state-in-effect -- sync drafts from rule props */
     setEmailDraft(rule.notify_email ?? '');
     setWebhookDraft(rule.notify_webhook_url ?? '');
+    /* eslint-enable react-hooks/set-state-in-effect */
   }, [rule.notify_email, rule.notify_webhook_url]);
 
   async function saveNotify(field: 'email' | 'webhook') {
@@ -379,7 +429,7 @@ function RuleRow({
             ) : (
               <Pill tone="neutral">Disabled</Pill>
             )}
-            {rule.snoozed_until && parseTimestamp(rule.snoozed_until) > Date.now() && (
+            {rule.snoozed_until && parseTimestamp(rule.snoozed_until) > now && (
               <Pill tone="blue">Snoozed</Pill>
             )}
           </div>

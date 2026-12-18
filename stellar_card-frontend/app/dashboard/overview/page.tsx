@@ -4,26 +4,27 @@
 
 'use client';
 
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import Link from 'next/link';
 import { useDashboard } from '../_lib/DashboardProvider';
 import { KpiTile, KpiRow } from '../_ui/KpiTile';
 import { Card } from '../_ui/Card';
 import { Pill } from '../_ui/Pill';
 import { EmptyState } from '../_ui/EmptyState';
-import { SpendChart } from '../_ui/SpendChart';
+import { DynamicSpendChart } from '@/app/lib/dynamic-imports';
 import { OrderStatusPill } from '../_ui/OrderStatusPill';
 import { PageContainer } from '../_ui/PageContainer';
 import { PageHeader } from '../_ui/PageHeader';
-import { formatUsd, parseTimestamp, timeAgo, bucketSpendByDay } from '../_lib/format';
+import { formatUsd, parseTimestamp, timeAgo, bucketSpendByDay, computeTopMerchants } from '../_lib/format';
 import { IN_FLIGHT_ORDER_STATUSES } from '../_lib/constants';
+import { TopMerchantsCard } from '../_ui/TopMerchantsCard';
 
 export default function OverviewPage() {
   const { user, info, agents, orders } = useDashboard();
   const isPlatformOwner = !!user?.is_platform_owner;
+  const [now] = useState(() => Date.now());
 
   const stats = useMemo(() => {
-    const now = Date.now();
     const DAY = 86_400_000;
     const in24h = orders.filter((o) => now - parseTimestamp(o.created_at) < DAY);
     const in7d = orders.filter((o) => now - parseTimestamp(o.created_at) < 7 * DAY);
@@ -59,6 +60,8 @@ export default function OverviewPage() {
         return { id, label: agent?.label ?? null, spent };
       });
 
+    const topMerchants = computeTopMerchants(orders, now);
+
     return {
       spend24h,
       spend7d,
@@ -67,8 +70,9 @@ export default function OverviewPage() {
       inFlight,
       delivered7d: delivered7d.length,
       topAgents,
+      topMerchants,
     };
-  }, [orders, agents]);
+  }, [orders, agents, now]);
 
   const chartData = useMemo(() => bucketSpendByDay(orders, 14), [orders]);
 
@@ -94,7 +98,7 @@ export default function OverviewPage() {
         <KpiTile
           label="Spend 7d"
           value={formatUsd(stats.spend7d)}
-          hint={`${orders.filter((o) => parseTimestamp(o.created_at) > Date.now() - 7 * 86400000).length} orders`}
+          hint={`${orders.filter((o) => parseTimestamp(o.created_at) > now - 7 * 86400000).length} orders`}
         />
         <KpiTile
           label="Success rate 7d"
@@ -128,7 +132,7 @@ export default function OverviewPage() {
             </Link>
           }
         >
-          <SpendChart data={chartData} height={220} />
+          <DynamicSpendChart data={chartData} height={220} />
         </Card>
 
         {isPlatformOwner ? (
@@ -197,6 +201,8 @@ export default function OverviewPage() {
           </Card>
         )}
       </div>
+
+      <TopMerchantsCard merchants={stats.topMerchants} />
 
       <Card
         title="Recent activity"

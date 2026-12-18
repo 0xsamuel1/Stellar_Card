@@ -34,6 +34,8 @@ import {
   type WalletBalance,
 } from './types';
 import { fetchAgents, fetchApprovals, fetchDashboard, fetchMe, fetchOrders } from './api';
+import { useSessionTimeout } from './useSessionTimeout';
+import { SessionTimeoutModal } from '../_ui/SessionTimeoutModal';
 
 interface DashboardState {
   loading: boolean;
@@ -93,10 +95,17 @@ async function fetchHorizonBalance(publicKey: string, network?: string): Promise
   }
 }
 
+// Default session duration used as a fallback when the backend does not
+// return a jwt_exp field: 1 hour from the last fetchMe call.
+const DEFAULT_SESSION_MS = 60 * 60 * 1000;
+
 export function DashboardProvider({ children }: { children: ReactNode }) {
   const [loading, setLoading] = useState(true);
   const [authError, setAuthError] = useState<string | null>(null);
   const [user, setUser] = useState<User | null>(null);
+  // Session expiry tracked as a ms timestamp.  Initialised to 1 hour
+  // from now; updated each time fetchMe succeeds.
+  const [sessionExpiresAt, setSessionExpiresAt] = useState(() => Date.now() + DEFAULT_SESSION_MS);
   const [info, setInfo] = useState<DashboardInfo | null>(null);
   const [agents, setAgents] = useState<ApiKey[]>([]);
   const [orders, setOrders] = useState<Order[]>([]);
@@ -142,6 +151,12 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
         const { user: u } = await fetchMe();
         if (!alive) return;
         setUser(u);
+        // Update session expiry from the server response if provided.
+        setSessionExpiresAt(
+          typeof (u as { jwt_exp?: number }).jwt_exp === 'number'
+            ? (u as { jwt_exp?: number }).jwt_exp! * 1000
+            : Date.now() + DEFAULT_SESSION_MS,
+        );
         await refresh();
       } catch (err) {
         if (alive) setAuthError((err as Error).message || 'not authenticated');
@@ -256,6 +271,23 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
     };
   }, [user, agentsWithWallets, info?.network]);
 
+  // Session timeout — only active once the user is authenticated.
+  const sessionTimeout = useSessionTimeout({
+    expiresAt: sessionExpiresAt,
+    onRefresh: async () => {
+      const { user: u } = await fetchMe();
+      const newExp =
+        typeof (u as { jwt_exp?: number }).jwt_exp === 'number'
+          ? (u as { jwt_exp?: number }).jwt_exp! * 1000
+          : Date.now() + DEFAULT_SESSION_MS;
+      setSessionExpiresAt(newExp);
+      return newExp;
+    },
+    onExpired: () => {
+      window.location.href = '/api/auth/login';
+    },
+  });
+
   const value = useMemo<DashboardState>(
     () => ({
       loading,
@@ -271,5 +303,16 @@ export function DashboardProvider({ children }: { children: ReactNode }) {
     [loading, authError, user, info, agents, orders, approvals, walletBalances, refresh],
   );
 
-  return <DashboardCtx.Provider value={value}>{children}</DashboardCtx.Provider>;
+  return (
+    <DashboardCtx.Provider value={value}>
+      {children}
+      {user && (
+        <SessionTimeoutModal
+          open={sessionTimeout.showWarning}
+          secondsLeft={sessionTimeout.secondsLeft}
+          onStayLoggedIn={sessionTimeout.onStayLoggedIn}
+        />
+      )}
+    </DashboardCtx.Provider>
+  );
 }

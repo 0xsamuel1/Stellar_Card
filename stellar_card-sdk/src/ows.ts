@@ -40,6 +40,7 @@ import {
   getHorizonUrl,
   InsufficientFeeError,
 } from './soroban';
+import type { ContractPaymentResult } from './types';
 
 const USDC_ISSUER = 'GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN';
 const STELLAR_CHAIN = 'stellar';
@@ -118,7 +119,11 @@ export function importStellarKey(
   vaultPath?: string,
 ): { walletId: string; publicKey: string } {
   const keypair = Keypair.fromSecret(stellarSecret);
-  const ed25519KeyHex = Buffer.from(keypair.rawSecretKey()).toString('hex');
+  const secretBuffer = Buffer.from(keypair.rawSecretKey());
+  const ed25519KeyHex = secretBuffer.toString('hex');
+  // Wipe the raw secret key material from memory now that it has been
+  // copied into the hex form handed to OWS vault storage.
+  zeroizeSecret(secretBuffer);
   const wallet = importWalletPrivateKey(
     name,
     '', // secp256k1 key (EVM) — not used for Stellar
@@ -129,6 +134,29 @@ export function importStellarKey(
     ed25519KeyHex,
   );
   return { walletId: wallet.id, publicKey: getStellarAddress(wallet) };
+}
+
+// ── Secure in-memory zeroization of secret keys ───────────────────────────
+
+/**
+ * Securely zero out secret key material held in a `Uint8Array`/`Buffer` in
+ * place.
+ *
+ * Fills every byte with `0` so the plaintext secret no longer resides in
+ * memory after it has been copied into a derived form (e.g. the hex form
+ * handed to OWS vault storage). JavaScript `string`s are immutable and
+ * cannot be overwritten in place — pass secrets as `Buffer`/`Uint8Array`
+ * when you need true in-memory zeroization, and reassign any `string`
+ * copies to `''` once they are no longer needed.
+ *
+ * @param buf - Buffer holding secret key material to be destroyed.
+ * @example
+ * const secret = Buffer.from(keypair.rawSecretKey());
+ * const hex = secret.toString('hex');
+ * zeroizeSecret(secret); // secret bytes wiped from memory
+ */
+export function zeroizeSecret(buf: Uint8Array): void {
+  buf.fill(0);
 }
 
 /**
@@ -429,7 +457,14 @@ export interface PayViaContractOwsOpts {
  */
 export interface PayViaContractOwsDeps {
   buildContractPaymentTx?: typeof buildContractPaymentTx;
-  submitSorobanTx?: typeof submitSorobanTx;
+  /**
+   * Injectable submit. Production uses {@link submitSorobanTx}.
+   * Tests may return a bare hash string for convenience — payViaContractOWS
+   * normalises both shapes into {@link ContractPaymentResult}.
+   */
+  submitSorobanTx?: (
+    ...args: Parameters<typeof submitSorobanTx>
+  ) => Promise<Awaited<ReturnType<typeof submitSorobanTx>> | string>;
   owsSignTx?: (
     tx: Transaction,
     walletName: string,
@@ -466,12 +501,12 @@ const PAY_VIA_CONTRACT_RETRY_DELAY_MS = 6_000;
  *
  * @param opts - Options including the wallet name, payment instructions, and network config.
  * @param deps - Optional injectable dependencies for testing (defaults to real implementations).
- * @returns The resulting transaction hash as a string.
+ * @returns A {@link ContractPaymentResult} with the transaction hash and fee refund metrics.
  */
 export async function payViaContractOWS(
   opts: PayViaContractOwsOpts,
   deps: PayViaContractOwsDeps = {},
-): Promise<string> {
+): Promise<ContractPaymentResult> {
   const {
     walletName,
     payment,
@@ -536,7 +571,24 @@ export async function payViaContractOWS(
 
     const resolvedHorizonUrl = horizonUrl ?? getHorizonUrl(networkPassphrase);
     try {
-      return await submitTx(tx, server, resolvedHorizonUrl);
+      const submitted = await submitTx(tx, server, resolvedHorizonUrl);
+      // Tests historically mocked submitSorobanTx to return a bare hash
+      // string — accept both shapes so existing stubs keep working.
+      const fallbackFee = String(tx.fee ?? '100');
+      if (typeof submitted === 'string') {
+        return {
+          hash: submitted,
+          feeCharged: fallbackFee,
+          feeRefunded: '0',
+          maxFee: fallbackFee,
+        };
+      }
+      return {
+        hash: submitted.hash,
+        feeCharged: submitted.feeCharged ?? fallbackFee,
+        feeRefunded: submitted.feeRefunded ?? '0',
+        maxFee: submitted.maxFee ?? fallbackFee,
+      };
     } catch (err) {
       lastErr = err;
       // Fee too low — retry with the network's required fee as floor.
@@ -843,3 +895,46 @@ export async function purchaseCardOWS(
     );
   }
 }
+
+// ── Secure Keystore Integration (#705) ──────────────────────────────────────
+
+export { createKeystore, NodeFileSystemKeystore, BrowserKeystore } from './keystore';
+export type { EncryptedKeystore } from './keystore';
+
+/**
+ * Persist an encrypted Stellar wallet secret using a cross-platform keystore adapter.
+ *
+ * @param walletName - Wallet identifier
+ * @param stellarSecret - Secret key (S...) to store
+ * @param passphrase - User passphrase to encrypt the secret
+ * @param keystore - Optional keystore adapter (defaults to auto-detected environment keystore)
+ */
+export async function saveWalletToKeystore(
+  walletName: string,
+  stellarSecret: string,
+  passphrase: string,
+  keystore?: import('./keystore').EncryptedKeystore,
+): Promise<void> {
+  const { createKeystore } = await import('./keystore');
+  const store = keystore ?? createKeystore();
+  await store.set(walletName, stellarSecret, passphrase);
+}
+
+/**
+ * Load and decrypt a Stellar wallet secret from a keystore adapter.
+ *
+ * @param walletName - Wallet identifier
+ * @param passphrase - User passphrase to decrypt the secret
+ * @param keystore - Optional keystore adapter (defaults to auto-detected environment keystore)
+ * @returns Decrypted Stellar secret key or null if not found
+ */
+export async function loadWalletFromKeystore(
+  walletName: string,
+  passphrase: string,
+  keystore?: import('./keystore').EncryptedKeystore,
+): Promise<string | null> {
+  const { createKeystore } = await import('./keystore');
+  const store = keystore ?? createKeystore();
+  return store.get(walletName, passphrase);
+}
+

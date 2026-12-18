@@ -185,6 +185,9 @@ export default async function RootLayout({
   const host = hdrs.get('host') || '';
   const isStatusSubdomain =
     host === 'status.stellar_card.com' || host.startsWith('status.stellar_card.com:');
+  // Middleware sets x-nonce on every request so the JSON-LD <script> tag
+  // carries the per-request nonce and passes the strict CSP script-src check.
+  const nonce = hdrs.get('x-nonce') ?? undefined;
 
   return (
     <html
@@ -201,6 +204,7 @@ export default async function RootLayout({
             so Google picks up both nodes under a single JSON array. */}
         <script
           type="application/ld+json"
+          nonce={nonce}
           dangerouslySetInnerHTML={{
             __html: JSON.stringify([jsonLdOrg, jsonLdSite]),
           }}

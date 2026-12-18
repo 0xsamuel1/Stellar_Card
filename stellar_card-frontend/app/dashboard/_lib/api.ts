@@ -127,6 +127,10 @@ export async function deleteAgent(id: string): Promise<void> {
   if (!res.ok) throw new Error(`delete agent failed: ${res.status}`);
 }
 
+export async function revokeApiKey(id: string): Promise<void> {
+  return deleteAgent(id);
+}
+
 export async function suspendAgent(id: string, suspend: boolean): Promise<void> {
   const path = suspend ? 'suspend' : 'unsuspend';
   const res = await fetch(`${API_BASE}/dashboard/api-keys/${id}/${path}`, { method: 'POST' });
@@ -280,6 +284,27 @@ export async function fetchPlatformAgents(): Promise<PlatformAgent[]> {
 
 export async function fetchPlatformUsers(): Promise<PlatformUser[]> {
   return json(await fetch(`${PLATFORM_BASE}/users`));
+}
+
+export async function updatePlatformUserRole(
+  userId: string,
+  role: string,
+): Promise<{ ok: boolean }> {
+  return json(
+    await fetch(`${PLATFORM_BASE}/users/${userId}/role`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ role }),
+    }),
+  );
+}
+
+export async function revokePlatformUserSessions(userId: string): Promise<{ ok: boolean }> {
+  return json(
+    await fetch(`${PLATFORM_BASE}/users/${userId}/sessions`, {
+      method: 'DELETE',
+    }),
+  );
 }
 
 export async function fetchPlatformDashboards(): Promise<PlatformDashboard[]> {

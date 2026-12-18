@@ -14,7 +14,7 @@ import { Button } from '../../_ui/Button';
 import { Toggle } from '../../_ui/Toggle';
 import { Input } from '../../_ui/Input';
 import { EmptyState } from '../../_ui/EmptyState';
-import { SpendChart } from '../../_ui/SpendChart';
+import { DynamicSpendChart } from '../../../lib/dynamic-imports';
 import { Drawer } from '../../_ui/Drawer';
 import { QrCode } from '../../_ui/QrCode';
 import { AgentStatePill } from '../../_ui/AgentStatePill';
@@ -34,15 +34,16 @@ export default function AgentDetailPage({ params }: PageProps) {
   const agent = agents.find((a) => a.id === id);
   const toast = useToast();
   const [topUpOpen, setTopUpOpen] = useState(false);
+  const [auditOpen, setAuditOpen] = useState(false);
   const group = useAgentGroup(id);
   const [groupDraft, setGroupDraft] = useState<string>('');
 
   // Keep the draft in sync whenever the stored group changes (e.g. after
-  // the user commits a new value or opens the page). This MUST be a
-  // useEffect — a setState inside useMemo is an anti-pattern that
-  // triggers React error #185 (infinite update loop).
+  // the user commits a new value or opens the page).
   useEffect(() => {
+    /* eslint-disable react-hooks/set-state-in-effect -- sync draft from external group storage */
     setGroupDraft(group ?? '');
+    /* eslint-enable react-hooks/set-state-in-effect */
   }, [group]);
 
   // Reuse hooks on every render but early-bail on missing data
@@ -202,10 +203,18 @@ export default function AgentDetailPage({ params }: PageProps) {
         </KpiRow>
 
         <Card title="Spend — last 14 days">
-          <SpendChart data={chartData} height={200} />
+          <DynamicSpendChart data={chartData} height={200} />
         </Card>
 
-        <Card title="Recent orders" padding={0}>
+        <Card
+          title="Recent orders"
+          padding={0}
+          actions={
+            <Button size="sm" onClick={() => setAuditOpen(true)}>
+              View audit log
+            </Button>
+          }
+        >
           {agentOrders.length === 0 ? (
             <EmptyState
               title="No orders yet"
@@ -571,6 +580,65 @@ export default function AgentDetailPage({ params }: PageProps) {
             description="This agent hasn't been onboarded yet. Once the claim code is redeemed and a wallet is created, a deposit address will appear here."
           />
         )}
+      </Drawer>
+      <Drawer
+        open={auditOpen}
+        onClose={() => setAuditOpen(false)}
+        title={`Audit log · ${liveAgent.label || 'agent'}`}
+        width={560}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+          <div style={{ color: 'var(--fg-dim)', fontSize: '0.72rem', lineHeight: 1.5 }}>
+            Every autonomous purchase issued by this agent, including its amount, merchant asset,
+            status, and timestamp.
+          </div>
+          {agentOrders.length === 0 ? (
+            <EmptyState
+              title="No purchases yet"
+              description="The audit log will populate after this agent issues its first purchase."
+            />
+          ) : (
+            agentOrders.map((order) => (
+              <div
+                key={order.id}
+                style={{
+                  border: '1px solid var(--border)',
+                  borderRadius: 8,
+                  padding: '0.75rem',
+                  background: 'var(--surface-2)',
+                }}
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    gap: '0.75rem',
+                    alignItems: 'center',
+                  }}
+                >
+                  <span style={{ fontFamily: 'var(--font-mono)', fontSize: '0.72rem' }}>
+                    {order.id.slice(0, 12)}
+                  </span>
+                  <OrderStatusPill status={order.status} />
+                </div>
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    marginTop: '0.5rem',
+                    fontSize: '0.76rem',
+                  }}
+                >
+                  <span>{order.payment_asset}</span>
+                  <strong>{formatUsd(order.amount_usdc)}</strong>
+                </div>
+                <div style={{ color: 'var(--fg-dim)', fontSize: '0.68rem', marginTop: '0.35rem' }}>
+                  {timeAgo(order.created_at)}
+                </div>
+              </div>
+            ))
+          )}
+        </div>
       </Drawer>
     </div>
   );

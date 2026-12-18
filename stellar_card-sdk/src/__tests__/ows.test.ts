@@ -60,9 +60,8 @@ vi.mock('@ctx.com/stellar-ows-core', () => ({
 
 // Mock Horizon server
 vi.mock('@stellar/stellar-sdk', async () => {
-  const actual = await vi.importActual<typeof import('@stellar/stellar-sdk')>(
-    '@stellar/stellar-sdk',
-  );
+  const actual =
+    await vi.importActual<typeof import('@stellar/stellar-sdk')>('@stellar/stellar-sdk');
   return {
     ...actual,
     Horizon: {
@@ -239,7 +238,9 @@ describe('importStellarKey', () => {
       throw new Error('Invalid key format');
     });
 
-    expect(() => importStellarKey('imported-wallet', VALID_STELLAR_SECRET)).toThrow('Invalid key format');
+    expect(() => importStellarKey('imported-wallet', VALID_STELLAR_SECRET)).toThrow(
+      'Invalid key format',
+    );
   });
 });
 
@@ -420,7 +421,7 @@ describe('payViaContractOWS', () => {
       },
     });
 
-    expect(result).toBe('soroban_tx_hash');
+    expect(result.hash).toBe('soroban_tx_hash');
   });
 
   it('retries on dropped transaction', async () => {
@@ -440,7 +441,7 @@ describe('payViaContractOWS', () => {
       },
     });
 
-    expect(result).toBe('retry_success_hash');
+    expect(result.hash).toBe('retry_success_hash');
     expect(submitSorobanTx).toHaveBeenCalledTimes(2);
   });
 

@@ -97,3 +97,37 @@ export function bucketSpendByDay(
   }
   return buckets;
 }
+
+export interface TopMerchantRow {
+  name: string;
+  orderCount: number;
+  totalUsdc: number;
+}
+
+// Return the top `limit` merchants (by USDC spend) from delivered orders in
+// the current calendar month.  Orders with a null/blank card_brand are
+// grouped under the name "Unknown".
+export function computeTopMerchants(
+  orders: Array<{ created_at: string; amount_usdc: string; status: string; card_brand: string | null }>,
+  now: number = Date.now(),
+  limit = 5,
+): TopMerchantRow[] {
+  const d = new Date(now);
+  const monthStart = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1);
+
+  const byName = new Map<string, { orderCount: number; totalUsdc: number }>();
+  for (const o of orders) {
+    if (o.status !== 'delivered') continue;
+    if (parseTimestamp(o.created_at) < monthStart) continue;
+    const name = o.card_brand?.trim() || 'Unknown';
+    const row = byName.get(name) ?? { orderCount: 0, totalUsdc: 0 };
+    row.orderCount += 1;
+    row.totalUsdc += parseFloat(o.amount_usdc) || 0;
+    byName.set(name, row);
+  }
+
+  return [...byName.entries()]
+    .sort((a, b) => b[1].totalUsdc - a[1].totalUsdc)
+    .slice(0, limit)
+    .map(([name, { orderCount, totalUsdc }]) => ({ name, orderCount, totalUsdc }));
+}

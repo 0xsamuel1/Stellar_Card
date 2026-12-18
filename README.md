@@ -110,4 +110,4 @@ Each successful payment emits one Soroban event. The `topic[0]` symbol identifie
 | `topic[2]` | `Address` | Sender's Stellar address               |
 | `value`    | `i128`    | Amount in stroops (1 XLM = 10,000,000) |
 
-The backend event watcher filters on both `pay_usdc` and `pay_xlm` symbols.
+The backend event watcher filters on both `pay_usdc` and `pay_xlm` symbol.
