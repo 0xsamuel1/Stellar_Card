@@ -127,6 +127,10 @@ export async function deleteAgent(id: string): Promise<void> {
   if (!res.ok) throw new Error(`delete agent failed: ${res.status}`);
 }
 
+export async function revokeApiKey(id: string): Promise<void> {
+  return deleteAgent(id);
+}
+
 export async function suspendAgent(id: string, suspend: boolean): Promise<void> {
   const path = suspend ? 'suspend' : 'unsuspend';
   const res = await fetch(`${API_BASE}/dashboard/api-keys/${id}/${path}`, { method: 'POST' });

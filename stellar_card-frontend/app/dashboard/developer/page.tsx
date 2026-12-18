@@ -14,13 +14,18 @@ import { EmptyState } from '../_ui/EmptyState';
 import { PageContainer } from '../_ui/PageContainer';
 import { PageHeader } from '../_ui/PageHeader';
 import { useToast } from '../_ui/Toast';
-import { fetchWebhookDeliveries, sendTestWebhook } from '../_lib/api';
-import type { WebhookDelivery } from '../_lib/types';
+import { useDashboard } from '../_lib/DashboardProvider';
+import { usePermissions } from '../_lib/usePermissions';
+import { fetchWebhookDeliveries, revokeApiKey, sendTestWebhook } from '../_lib/api';
+import type { ApiKey, WebhookDelivery } from '../_lib/types';
 import { timeAgo } from '../_lib/format';
 import { MerchantSandbox } from './MerchantSandbox';
+import { ApiKeysSection } from './ApiKeysSection';
 
 export default function DeveloperPage() {
   const toast = useToast();
+  const { agents, refresh } = useDashboard();
+  const { can } = usePermissions();
   const [deliveries, setDeliveries] = useState<WebhookDelivery[] | null>(null);
   const [selected, setSelected] = useState<WebhookDelivery | null>(null);
   const [testUrl, setTestUrl] = useState('');
@@ -57,11 +62,28 @@ export default function DeveloperPage() {
     }
   }
 
+  async function handleRevokeApiKey(id: string) {
+    await revokeApiKey(id);
+    await refresh();
+  }
+
+  function handleApiKeyRevoked(key: ApiKey) {
+    toast.push(`Revoked API key "${key.label || key.id}"`, 'success');
+  }
+
   return (
     <PageContainer>
       <PageHeader
         title="Developer"
-        subtitle="Webhook delivery log, send a test webhook, and grab integration snippets."
+        subtitle="Manage API keys, test webhooks, inspect deliveries, and grab integration snippets."
+      />
+
+      <ApiKeysSection
+        apiKeys={agents}
+        canRevoke={can('agent:delete')}
+        onRevoke={handleRevokeApiKey}
+        onRevoked={handleApiKeyRevoked}
+        onError={(message) => toast.push(message, 'error')}
       />
 
       <MerchantSandbox />
@@ -106,9 +128,10 @@ export default function DeveloperPage() {
             />
           </div>
           <div style={{ fontSize: '0.7rem', color: 'var(--fg-dim)', lineHeight: 1.5 }}>
-            We&apos;ll POST a sample <code>delivered</code> payload with fake card data. If you pass a
-            secret, we&apos;ll sign it with <code>X-Stellar_Card-Signature: sha256=hex(HMAC(ts.body))</code>{' '}
-            and <code>X-Stellar_Card-Timestamp</code>.
+            We&apos;ll POST a sample <code>delivered</code> payload with fake card data. If you pass
+            a secret, we&apos;ll sign it with{' '}
+            <code>X-Stellar_Card-Signature: sha256=hex(HMAC(ts.body))</code> and{' '}
+            <code>X-Stellar_Card-Timestamp</code>.
           </div>
           <Button
             variant="primary"
@@ -192,8 +215,8 @@ export default function DeveloperPage() {
               lineHeight: 1.55,
             }}
           >
-            The <code>stellar_card</code> npm package ships a CLI for onboarding and a TypeScript SDK
-            for purchases. See{' '}
+            The <code>stellar_card</code> npm package ships a CLI for onboarding and a TypeScript
+            SDK for purchases. See{' '}
             <a
               href="https://stellar_card.com/docs"
               target="_blank"
