@@ -28,8 +28,8 @@ describe('approval policy helpers', () => {
   });
 
   it('falls back to the existing amount policy when risk metadata is absent', () => {
-    expect(isLowRiskApproval(approval({ amount_usdc: '100' }))).toBe(true);
-    expect(isLowRiskApproval(approval({ amount_usdc: '100.01' }))).toBe(false);
+    expect(isLowRiskApproval(approval({ amount_usdc: '500' }))).toBe(true);
+    expect(isLowRiskApproval(approval({ amount_usdc: '500.01' }))).toBe(false);
   });
 
   it('returns only pending low-risk approvals for batch actions', () => {
