@@ -33,6 +33,11 @@ import { useEffect, useRef } from 'react';
 // flag is module-scoped so the React strict-mode double-mount doesn't
 // double up the listeners either.
 let tiltInstalled = false;
+let tiltCard: HTMLElement | null = null;
+
+function registerTiltCard(el: HTMLElement | null) {
+  tiltCard = el;
+}
 
 function installTilt() {
   if (tiltInstalled || typeof window === 'undefined') return;
@@ -40,24 +45,21 @@ function installTilt() {
 
   const root = document.documentElement;
 
+  // Disable tilt on touch screens and when the user prefers reduced motion.
+  const reduceMotion = window.matchMedia('(prefers-reduced-motion: reduce)');
+  const coarsePointer = window.matchMedia('(hover: none)');
+  if (reduceMotion.matches || coarsePointer.matches) {
+    root.style.setProperty('--load-progress', '1');
+    root.style.setProperty('--sheen-angle', '135deg');
+    return;
+  }
+
   // Kick the load-in progress variable to 1 on the first frame. Until
   // this runs, elements that multiply their opacity by
   // var(--load-progress) are fully hidden — so the sheen, grid texture,
   // noise speckle, orb highlights and corner rings all gate-in behind
   // the outline + shell intro instead of being visible from frame 1.
   requestAnimationFrame(() => root.style.setProperty('--load-progress', '1'));
-
-  // Note: the tilt / parallax loop does NOT gate on
-  // prefers-reduced-motion. An earlier commit did, but Windows
-  // users who toggle "Show animations in Windows" off (a common
-  // setting for perceived perf) end up with prefers-reduced-motion:
-  // reduce set, and they didn't expect parallax to disappear as a
-  // side effect. The real perf cost was never the pointer tilt loop
-  // — it was the filter: blur(...) on pointer-bound backgrounds
-  // (scene, halo, card-shadow) and the continuous hc-floatCard filter
-  // animation. Those were removed in 4845dcc, so this rAF is cheap
-  // enough to run unconditionally: six CSS variable writes per
-  // frame driving composite-only transforms.
 
   // Tilt targets (pixels / degrees) + lerped current values
   let pointerX = 0;
@@ -69,6 +71,9 @@ function installTilt() {
   let targetGlareY = 50;
   let currentGlareX = 50;
   let currentGlareY = 50;
+  // Sheen gradient angle derived from the mouse angle relative to card center.
+  let targetSheenAngle = 135;
+  let currentSheenAngle = 135;
   let lastMove = performance.now();
 
   function setVar(name: string, value: string) {
@@ -76,22 +81,28 @@ function installTilt() {
   }
 
   function onMove(e: PointerEvent) {
-    // Read the root rect fresh on each event. An earlier refactor
-    // tried to cache the rect and invalidate on scroll/resize — but
-    // documentElement's rect changes on scroll (its top becomes
-    // negative) and on any mid-page reflow, and the cache got stale
-    // enough to break the parallax math. getBoundingClientRect on
-    // documentElement is a few microseconds in practice — not worth
-    // the correctness risk.
-    const rect = root.getBoundingClientRect();
-    const x = (e.clientX - rect.left) / rect.width;
-    const y = (e.clientY - rect.top) / rect.height;
-    const clampX = Math.max(0, Math.min(1, x));
-    const clampY = Math.max(0, Math.min(1, y));
-    pointerX = (clampX - 0.5) * 30;
-    pointerY = (clampY - 0.5) * 22;
-    targetGlareX = clampX * 100;
-    targetGlareY = clampY * 100;
+    // Ignore touch pointers — tilt is mouse-only.
+    if (e.pointerType === 'touch') return;
+
+    // Mouse coordinates relative to the card center. Falls back to the
+    // document element when no card is registered yet.
+    const el = tiltCard ?? root;
+    const rect = el.getBoundingClientRect();
+    const centerX = rect.left + rect.width / 2;
+    const centerY = rect.top + rect.height / 2;
+    // Normalized offset from card center in [-1, 1].
+    const nx = rect.width
+      ? Math.max(-1, Math.min(1, (e.clientX - centerX) / (rect.width / 2)))
+      : 0;
+    const ny = rect.height
+      ? Math.max(-1, Math.min(1, (e.clientY - centerY) / (rect.height / 2)))
+      : 0;
+    pointerX = nx * 30;
+    pointerY = ny * 22;
+    targetGlareX = ((e.clientX - rect.left) / rect.width) * 100;
+    targetGlareY = ((e.clientY - rect.top) / rect.height) * 100;
+    targetSheenAngle =
+      (Math.atan2(e.clientY - centerY, e.clientX - centerX) * 180) / Math.PI + 90;
     lastMove = performance.now();
   }
   function onLeave() {
@@ -99,6 +110,7 @@ function installTilt() {
     pointerY = 0;
     targetGlareX = 50;
     targetGlareY = 50;
+    targetSheenAngle = 135;
   }
 
   function animate() {
@@ -115,13 +127,19 @@ function installTilt() {
     currentY += (targetY - currentY) * 0.08;
     currentGlareX += (targetGlareX - currentGlareX) * 0.08;
     currentGlareY += (targetGlareY - currentGlareY) * 0.08;
+    currentSheenAngle += (targetSheenAngle - currentSheenAngle) * 0.08;
+
+    // Subtle 3D tilt, hard-capped at 12 degrees on each axis.
+    const rotateY = Math.max(-12, Math.min(12, currentX * 0.55));
+    const rotateX = Math.max(-12, Math.min(12, -currentY * 0.7));
 
     setVar('--card-x', `${currentX}px`);
     setVar('--card-y', `${currentY}px`);
-    setVar('--rotate-y', `${currentX * 0.55}deg`);
-    setVar('--rotate-x', `${-currentY * 0.7}deg`);
+    setVar('--rotate-y', `${rotateY}deg`);
+    setVar('--rotate-x', `${rotateX}deg`);
     setVar('--pointer-x', `${currentGlareX}%`);
     setVar('--pointer-y', `${currentGlareY}%`);
+    setVar('--sheen-angle', `${currentSheenAngle}deg`);
 
     requestAnimationFrame(animate);
   }
@@ -166,6 +184,11 @@ export function HeroScene() {
 export function HeroCard() {
   const cardRef = useRef<HTMLElement>(null);
   useTilt();
+
+  useEffect(() => {
+    registerTiltCard(cardRef.current);
+    return () => registerTiltCard(null);
+  }, []);
 
   return (
     <>
@@ -236,6 +259,9 @@ function SceneStyles() {
         --rotate-y: 12deg;
         --pointer-x: 50%;
         --pointer-y: 50%;
+        /* Sheen reflection gradient angle driven by the mouse angle
+           relative to the card center. */
+        --sheen-angle: 135deg;
         /* Gates the sheen + noise + orbs + rings opacity until the
            outline + shell intro has established the card shape.
            installTilt() flips this to 1 on the first rAF tick. */
@@ -427,14 +453,15 @@ function CardStyles() {
         pointer-events: none;
       }
       .hc-card::before {
-        /* The previous version used mix-blend-mode: screen to
-           brighten the card face where the cursor hovers. Blend modes
-           force a new compositing layer and re-composite on every
-           paint, which is extremely expensive under software
-           rendering. A straight rgba overlay looks ~identical on
-           a dark card without the blend-mode cost. */
+        /* Light sheen reflection gradient that shifts with the mouse
+           angle relative to the card center. */
         background:
-          linear-gradient(115deg, transparent 20%, rgba(255, 255, 255, 0.18) 45%, transparent 58%),
+          linear-gradient(
+            var(--sheen-angle),
+            transparent 18%,
+            rgba(255, 255, 255, 0.2) 45%,
+            transparent 62%
+          ),
           radial-gradient(
             circle at var(--pointer-x) var(--pointer-y),
             rgba(255, 255, 255, 0.22),
