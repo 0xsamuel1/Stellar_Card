@@ -1,6 +1,6 @@
 import type { ApprovalRequest, User } from './types';
 
-export const LOW_RISK_MAX_USDC = 100;
+export const LOW_RISK_MAX_USDC = 500;
 
 export function isLowRiskApproval(approval: ApprovalRequest): boolean {
   if (approval.risk_level) return approval.risk_level.toLowerCase() === 'low';
