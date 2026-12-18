@@ -181,6 +181,51 @@ export default function AlertsPage() {
         )}
       </Card>
 
+      <Card title="Agent spend limit notifications">
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+          <p style={{ margin: 0, color: 'var(--fg-dim)', fontSize: '0.76rem', lineHeight: 1.5 }}>
+            Get an email or webhook notification before an agent exhausts its configured spend
+            limit. These thresholds are independent from approval rules.
+          </p>
+          {userRules.filter((rule) => rule.kind === 'agent_balance_low').length === 0 ? (
+            <EmptyState
+              title="No spend-limit notifications"
+              description="Create an agent balance alert to start receiving threshold notifications."
+              cta={
+                perms.can('alert:write') ? (
+                  <Button variant="primary" onClick={() => setCreateOpen(true)}>
+                    + Add threshold
+                  </Button>
+                ) : undefined
+              }
+            />
+          ) : (
+            <div style={{ display: 'grid', gap: '0.5rem' }}>
+              {userRules
+                .filter((rule) => rule.kind === 'agent_balance_low')
+                .map((rule) => (
+                  <div
+                    key={rule.id}
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      border: '1px solid var(--border)',
+                      borderRadius: 8,
+                      padding: '0.7rem 0.8rem',
+                    }}
+                  >
+                    <span>{rule.name}</span>
+                    <Pill tone={rule.enabled ? 'green' : 'neutral'}>
+                      {rule.enabled ? 'Enabled' : 'Paused'}
+                    </Pill>
+                  </div>
+                ))}
+            </div>
+          )}
+        </div>
+      </Card>
+
       {isPlatformOwner && (
         <Card
           title={
