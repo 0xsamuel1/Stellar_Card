@@ -5,7 +5,7 @@
 
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Card } from '../_ui/Card';
 import { Pill } from '../_ui/Pill';
 import { PageContainer } from '../_ui/PageContainer';
@@ -14,10 +14,29 @@ import { EmptyState } from '../_ui/EmptyState';
 import { fetchMerchants } from '../_lib/api';
 import type { EnabledMerchant } from '../_lib/types';
 import { formatUsd } from '../_lib/format';
+import { Input } from '../_ui/Input';
+import { Button } from '../_ui/Button';
+import { Drawer } from '../_ui/Drawer';
 
 export default function MerchantsPage() {
   const [merchants, setMerchants] = useState<EnabledMerchant[] | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [query, setQuery] = useState('');
+  const [debouncedQuery, setDebouncedQuery] = useState('');
+  const [selected, setSelected] = useState<EnabledMerchant | null>(null);
+  const [requestOpen, setRequestOpen] = useState(false);
+
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedQuery(query.trim().toLowerCase()), 250);
+    return () => clearTimeout(timer);
+  }, [query]);
+
+  const filtered = useMemo(
+    () => (merchants ?? []).filter((merchant) => !debouncedQuery ||
+      [merchant.name, merchant.country, merchant.currency, merchant.description]
+        .join(' ').toLowerCase().includes(debouncedQuery)),
+    [merchants, debouncedQuery],
+  );
 
   useEffect(() => {
     let alive = true;
@@ -39,6 +58,12 @@ export default function MerchantsPage() {
         title="Merchants"
         subtitle="Gift card products Stellar_Card has onboarded. More are coming — contact support if you need a specific one enabled."
       />
+      <div style={{ display: 'flex', gap: '0.75rem', alignItems: 'center', marginBottom: '1rem' }}>
+        <div style={{ flex: 1, maxWidth: 420 }}>
+          <Input aria-label="Search merchants" placeholder="Search merchants…" value={query} onChange={(event) => setQuery(event.target.value)} />
+        </div>
+        <Button onClick={() => setRequestOpen(true)}>Request new merchant</Button>
+      </div>
 
       {error ? (
         <Card>
@@ -56,19 +81,21 @@ export default function MerchantsPage() {
             gap: '1rem',
           }}
         >
-          {merchants.map((m) => (
-            <MerchantCard key={m.id} merchant={m} />
+          {filtered.map((m) => (
+            <MerchantCard key={m.id} merchant={m} onOpen={() => setSelected(m)} />
           ))}
-          <ComingSoonCard />
+          {filtered.length === 0 ? <ComingSoonCard /> : null}
         </div>
       )}
+      <MerchantDetails merchant={selected} onClose={() => setSelected(null)} />
+      <RequestMerchantDialog open={requestOpen} onClose={() => setRequestOpen(false)} />
     </PageContainer>
   );
 }
 
-function MerchantCard({ merchant }: { merchant: EnabledMerchant }) {
+function MerchantCard({ merchant, onOpen }: { merchant: EnabledMerchant; onOpen: () => void }) {
   return (
-    <div
+    <button type="button" onClick={onOpen}
       style={{
         background: 'var(--surface)',
         border: '1px solid var(--border)',
@@ -78,6 +105,8 @@ function MerchantCard({ merchant }: { merchant: EnabledMerchant }) {
         flexDirection: 'column',
         gap: '0.8rem',
         boxShadow: 'var(--shadow-card)',
+        textAlign: 'left',
+        cursor: 'pointer',
       }}
     >
       <div style={{ display: 'flex', alignItems: 'center', gap: '0.65rem' }}>
@@ -146,7 +175,43 @@ function MerchantCard({ merchant }: { merchant: EnabledMerchant }) {
           value={`${formatUsd(merchant.min_amount, 0)}–${formatUsd(merchant.max_amount, 0)}`}
         />
       </div>
-    </div>
+    </button>
+  );
+}
+
+function MerchantDetails({ merchant, onClose }: { merchant: EnabledMerchant | null; onClose: () => void }) {
+  return (
+    <Drawer open={!!merchant} onClose={onClose} title={merchant?.name ?? 'Merchant details'} width={440}>
+      {merchant && <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+        <div style={{ color: 'var(--fg-dim)', fontSize: '0.78rem', lineHeight: 1.5 }}>{merchant.description}</div>
+        <Stat label="Transaction limit" value={`${formatUsd(merchant.min_amount, 0)} – ${formatUsd(merchant.max_amount, 0)}`} />
+        <Stat label="Currency" value={`${merchant.currency} · ${merchant.country}`} />
+        <Stat label="Redeem type" value={merchant.redeem_type} />
+        <div style={{ padding: '0.9rem', background: 'var(--surface-2)', borderRadius: 8, border: '1px solid var(--border)' }}>
+          <div style={{ fontSize: '0.66rem', color: 'var(--fg-dim)', textTransform: 'uppercase' }}>Card success rate</div>
+          <div style={{ marginTop: '0.35rem', fontSize: '1.4rem', fontFamily: 'var(--font-mono)', color: 'var(--green)' }}>—</div>
+          <div style={{ fontSize: '0.7rem', color: 'var(--fg-dim)' }}>Live rate will appear after transaction history is available.</div>
+        </div>
+      </div>}
+    </Drawer>
+  );
+}
+
+function RequestMerchantDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
+  const [category, setCategory] = useState('Retail');
+  return (
+    <Drawer open={open} onClose={onClose} title="Request a new merchant" width={420}>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+        <p style={{ color: 'var(--fg-dim)', fontSize: '0.78rem', lineHeight: 1.5, margin: 0 }}>Tell us which merchant would help your agents purchase more reliably.</p>
+        <Input aria-label="Merchant name" placeholder="Merchant name" />
+        <label style={{ color: 'var(--fg-dim)', fontSize: '0.72rem' }}>Category
+          <select value={category} onChange={(event) => setCategory(event.target.value)} style={{ display: 'block', width: '100%', marginTop: 6, padding: '0.6rem', background: 'var(--surface-2)', color: 'var(--fg)', border: '1px solid var(--border)', borderRadius: 6 }}>
+            {['Retail', 'Travel', 'Food & dining', 'Entertainment', 'Services'].map((value) => <option key={value}>{value}</option>)}
+          </select>
+        </label>
+        <Button variant="primary" onClick={onClose}>Submit request</Button>
+      </div>
+    </Drawer>
   );
 }
 
