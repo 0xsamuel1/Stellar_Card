@@ -162,6 +162,22 @@ export async function approveOrders(ids: string[]): Promise<{ failedIds: string[
       result.status === 'rejected' ? [ids[index]] : [],
     ),
   };
+/** Queue a failed order for fulfillment retry. */
+export async function retryOrderFulfillment(id: string): Promise<void> {
+  const res = await fetch(`${API_BASE}/dashboard/orders/${id}/retry`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+  });
+  if (!res.ok) {
+    let detail = '';
+    try {
+      const body = await res.json();
+      detail = body?.message || body?.error || '';
+    } catch {
+      /* ignore */
+    }
+    throw new Error(detail || `retry failed: ${res.status}`);
+  }
 }
 
 // ── Phase 3 endpoints ────────────────────────────────────────────────────────
@@ -293,6 +309,27 @@ export async function fetchPlatformAgents(): Promise<PlatformAgent[]> {
 
 export async function fetchPlatformUsers(): Promise<PlatformUser[]> {
   return json(await fetch(`${PLATFORM_BASE}/users`));
+}
+
+export async function updatePlatformUserRole(
+  userId: string,
+  role: string,
+): Promise<{ ok: boolean }> {
+  return json(
+    await fetch(`${PLATFORM_BASE}/users/${userId}/role`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ role }),
+    }),
+  );
+}
+
+export async function revokePlatformUserSessions(userId: string): Promise<{ ok: boolean }> {
+  return json(
+    await fetch(`${PLATFORM_BASE}/users/${userId}/sessions`, {
+      method: 'DELETE',
+    }),
+  );
 }
 
 export async function fetchPlatformDashboards(): Promise<PlatformDashboard[]> {
