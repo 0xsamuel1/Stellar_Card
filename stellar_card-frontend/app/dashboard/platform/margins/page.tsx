@@ -15,6 +15,7 @@ import { KpiRow, KpiTile } from '../../_ui/KpiTile';
 import { EmptyState } from '../../_ui/EmptyState';
 import { fetchPlatformMargins, type PlatformMargins } from '../../_lib/api';
 import { timeAgo, formatUsd } from '../../_lib/format';
+import { FeeConfigForm } from './FeeConfigForm';
 import {
   buildAccountingCsv,
   buildReconciliationReport,
@@ -166,6 +167,8 @@ export default function PlatformMarginsPage() {
           </div>
         }
       />
+
+      <FeeConfigForm />
 
       {error && (
         <Card>
