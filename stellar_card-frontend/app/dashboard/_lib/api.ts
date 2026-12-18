@@ -286,6 +286,27 @@ export async function fetchPlatformUsers(): Promise<PlatformUser[]> {
   return json(await fetch(`${PLATFORM_BASE}/users`));
 }
 
+export async function updatePlatformUserRole(
+  userId: string,
+  role: string,
+): Promise<{ ok: boolean }> {
+  return json(
+    await fetch(`${PLATFORM_BASE}/users/${userId}/role`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ role }),
+    }),
+  );
+}
+
+export async function revokePlatformUserSessions(userId: string): Promise<{ ok: boolean }> {
+  return json(
+    await fetch(`${PLATFORM_BASE}/users/${userId}/sessions`, {
+      method: 'DELETE',
+    }),
+  );
+}
+
 export async function fetchPlatformDashboards(): Promise<PlatformDashboard[]> {
   return json(await fetch(`${PLATFORM_BASE}/dashboards`));
 }
