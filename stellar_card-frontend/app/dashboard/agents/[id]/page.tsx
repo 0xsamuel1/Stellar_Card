@@ -34,6 +34,7 @@ export default function AgentDetailPage({ params }: PageProps) {
   const agent = agents.find((a) => a.id === id);
   const toast = useToast();
   const [topUpOpen, setTopUpOpen] = useState(false);
+  const [auditOpen, setAuditOpen] = useState(false);
   const group = useAgentGroup(id);
   const [groupDraft, setGroupDraft] = useState<string>('');
 
@@ -205,7 +206,15 @@ export default function AgentDetailPage({ params }: PageProps) {
           <DynamicSpendChart data={chartData} height={200} />
         </Card>
 
-        <Card title="Recent orders" padding={0}>
+        <Card
+          title="Recent orders"
+          padding={0}
+          actions={
+            <Button size="sm" onClick={() => setAuditOpen(true)}>
+              View audit log
+            </Button>
+          }
+        >
           {agentOrders.length === 0 ? (
             <EmptyState
               title="No orders yet"
@@ -571,6 +580,65 @@ export default function AgentDetailPage({ params }: PageProps) {
             description="This agent hasn't been onboarded yet. Once the claim code is redeemed and a wallet is created, a deposit address will appear here."
           />
         )}
+      </Drawer>
+      <Drawer
+        open={auditOpen}
+        onClose={() => setAuditOpen(false)}
+        title={`Audit log · ${liveAgent.label || 'agent'}`}
+        width={560}
+      >
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
+          <div style={{ color: 'var(--fg-dim)', fontSize: '0.72rem', lineHeight: 1.5 }}>
+            Every autonomous purchase issued by this agent, including its amount, merchant asset,
+            status, and timestamp.
+          </div>
+          {agentOrders.length === 0 ? (
+            <EmptyState
+              title="No purchases yet"
+              description="The audit log will populate after this agent issues its first purchase."
+            />
+          ) : (
+            agentOrders.map((order) => (
+              <div
+                key={order.id}
+                style={{
+                  border: '1px solid var(--border)',
+                  borderRadius: 8,
+                  padding: '0.75rem',
+                  background: 'var(--surface-2)',
+                }}
+              >
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    gap: '0.75rem',
+                    alignItems: 'center',
+                  }}
+                >
+                  <span style={{ fontFamily: 'var(--font-mono)', fontSize: '0.72rem' }}>
+                    {order.id.slice(0, 12)}
+                  </span>
+                  <OrderStatusPill status={order.status} />
+                </div>
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    marginTop: '0.5rem',
+                    fontSize: '0.76rem',
+                  }}
+                >
+                  <span>{order.payment_asset}</span>
+                  <strong>{formatUsd(order.amount_usdc)}</strong>
+                </div>
+                <div style={{ color: 'var(--fg-dim)', fontSize: '0.68rem', marginTop: '0.35rem' }}>
+                  {timeAgo(order.created_at)}
+                </div>
+              </div>
+            ))
+          )}
+        </div>
       </Drawer>
     </div>
   );
