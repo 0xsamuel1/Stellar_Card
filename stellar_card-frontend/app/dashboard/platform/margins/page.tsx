@@ -14,6 +14,7 @@ import { KpiRow, KpiTile } from '../../_ui/KpiTile';
 import { EmptyState } from '../../_ui/EmptyState';
 import { fetchPlatformMargins, type PlatformMargins } from '../../_lib/api';
 import { timeAgo, formatUsd } from '../../_lib/format';
+import { FeeConfigForm } from './FeeConfigForm';
 
 const TH: React.CSSProperties = {
   padding: '0.6rem 0.75rem',
@@ -74,6 +75,8 @@ export default function PlatformMarginsPage() {
         title="Margins"
         subtitle="Per-order revenue, cost of sale, and margin. Only orders with real settlement data are included in the totals."
       />
+
+      <FeeConfigForm />
 
       {error && (
         <Card>
