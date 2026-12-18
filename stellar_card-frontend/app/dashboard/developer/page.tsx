@@ -26,6 +26,7 @@ export default function DeveloperPage() {
   const [testUrl, setTestUrl] = useState('');
   const [testSecret, setTestSecret] = useState('');
   const [testing, setTesting] = useState(false);
+  const [snippetTab, setSnippetTab] = useState<'npm' | 'quickstart'>('npm');
 
   const reload = useCallback(async () => {
     try {
@@ -63,6 +64,57 @@ export default function DeveloperPage() {
         title="Developer"
         subtitle="Webhook delivery log, send a test webhook, and grab integration snippets."
       />
+
+      <Card title="Install the SDK">
+        <div
+          style={{ display: 'flex', gap: '0.4rem', marginBottom: '0.8rem' }}
+          role="tablist"
+          aria-label="SDK installation snippets"
+        >
+          {(['npm', 'quickstart'] as const).map((tab) => (
+            <button
+              key={tab}
+              role="tab"
+              aria-selected={snippetTab === tab}
+              onClick={() => setSnippetTab(tab)}
+              style={{
+                border: `1px solid ${snippetTab === tab ? 'var(--green-border)' : 'var(--border)'}`,
+                background: snippetTab === tab ? 'var(--green-muted)' : 'transparent',
+                color: snippetTab === tab ? 'var(--green)' : 'var(--fg-muted)',
+                borderRadius: 6,
+                padding: '0.4rem 0.7rem',
+                fontSize: '0.72rem',
+                cursor: 'pointer',
+              }}
+            >
+              {tab === 'npm' ? 'Install' : 'Quickstart'}
+            </button>
+          ))}
+        </div>
+        <pre
+          role="tabpanel"
+          style={{
+            margin: 0,
+            padding: '0.8rem',
+            overflowX: 'auto',
+            borderRadius: 7,
+            background: 'var(--surface-2)',
+            border: '1px solid var(--border)',
+            color: 'var(--fg)',
+            fontSize: '0.72rem',
+            lineHeight: 1.6,
+          }}
+        >
+          <code>
+            {snippetTab === 'npm'
+              ? 'npm install @conduit-protocol/sdk @streamfi/react @stellar/stellar-sdk'
+              : `import { ConduitClient } from '@conduit-protocol/sdk';\n\nconst client = new ConduitClient({\n  network: 'testnet',\n  factoryAddress: process.env.STELLAR_FACTORY_ADDRESS,\n});\n\nconst streams = await client.listStreams({ recipient: walletAddress });`}
+          </code>
+        </pre>
+        <div style={{ color: 'var(--fg-dim)', fontSize: '0.7rem', marginTop: '0.65rem' }}>
+          Use testnet credentials while developing. Never expose a signing secret in browser code.
+        </div>
+      </Card>
 
       <MerchantSandbox />
 
@@ -106,9 +158,10 @@ export default function DeveloperPage() {
             />
           </div>
           <div style={{ fontSize: '0.7rem', color: 'var(--fg-dim)', lineHeight: 1.5 }}>
-            We&apos;ll POST a sample <code>delivered</code> payload with fake card data. If you pass a
-            secret, we&apos;ll sign it with <code>X-Stellar_Card-Signature: sha256=hex(HMAC(ts.body))</code>{' '}
-            and <code>X-Stellar_Card-Timestamp</code>.
+            We&apos;ll POST a sample <code>delivered</code> payload with fake card data. If you pass
+            a secret, we&apos;ll sign it with{' '}
+            <code>X-Stellar_Card-Signature: sha256=hex(HMAC(ts.body))</code> and{' '}
+            <code>X-Stellar_Card-Timestamp</code>.
           </div>
           <Button
             variant="primary"
@@ -192,8 +245,8 @@ export default function DeveloperPage() {
               lineHeight: 1.55,
             }}
           >
-            The <code>stellar_card</code> npm package ships a CLI for onboarding and a TypeScript SDK
-            for purchases. See{' '}
+            The <code>stellar_card</code> npm package ships a CLI for onboarding and a TypeScript
+            SDK for purchases. See{' '}
             <a
               href="https://stellar_card.com/docs"
               target="_blank"
