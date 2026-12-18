@@ -1,6 +1,7 @@
 'use client';
 
-import { useMemo, useState } from 'react';
+import Link from 'next/link';
+import { useEffect, useMemo, useState } from 'react';
 import { useDashboard } from '../_lib/DashboardProvider';
 import { approveOrder, approveOrders, rejectOrder } from '../_lib/api';
 import { isLowRiskApproval, pendingLowRiskApprovals, violatesTwoPersonRule } from '../_lib/approvalPolicy';
@@ -20,6 +21,9 @@ export default function ApprovalsPage() {
   const [selected, setSelected] = useState<string[]>([]);
   const [rejectTarget, setRejectTarget] = useState<string | null>(null);
   const [reason, setReason] = useState('');
+  const [batchOpen, setBatchOpen] = useState(false);
+  const [bannerDismissed, setBannerDismissed] = useState(false);
+  useEffect(() => setBannerDismissed(sessionStorage.getItem('stellar_card.two_person_banner_dismissed') === '1'), []);
   const lowRisk = useMemo(() => pendingLowRiskApprovals(approvals), [approvals]);
   const lowRiskIds = useMemo(() => new Set(lowRisk.map((a) => a.id)), [lowRisk]);
   const conflicts = approvals.some((a) => violatesTwoPersonRule(a, user));
@@ -67,6 +71,7 @@ export default function ApprovalsPage() {
       const result = await approveOrders(ids);
       await refresh();
       setSelected([]);
+      setBatchOpen(false);
       if (result.failedIds.length) {
         toast.push(`${ids.length - result.failedIds.length} approved; ${result.failedIds.length} failed`, 'error');
       } else {
@@ -87,20 +92,23 @@ export default function ApprovalsPage() {
         {lowRisk.length > 0 && (
           <div style={{ display: 'flex', gap: '0.5rem' }}>
             <Button size="sm" onClick={() => setSelected(lowRisk.map((a) => a.id))}>Select low-risk</Button>
-            <Button size="sm" variant="primary" onClick={approveSelected} disabled={busy || selected.length === 0}>Approve selected ({selected.length})</Button>
+            <Button size="sm" variant="primary" onClick={() => setBatchOpen(true)} disabled={busy || selected.length === 0}>Approve selected ({selected.length})</Button>
           </div>
         )}
       </div>
-      {conflicts && (
-        <div role="alert" style={{ padding: '0.8rem 1rem', border: '1px solid var(--yellow-border)', background: 'var(--yellow-muted)', borderRadius: 8, color: 'var(--fg)', fontSize: '0.78rem' }}>
-          <strong>Two-person rule active.</strong> Requests submitted by your account cannot be approved by you. Ask another authorised operator to review them.
+      {conflicts && !bannerDismissed && (
+        <div role="region" aria-label="Two-person approval policy" style={{ position: 'relative' }}>
+          <div role="alert" style={{ padding: '0.8rem 1rem', border: '1px solid var(--yellow-border)', background: 'var(--yellow-muted)', borderRadius: 8, color: 'var(--fg)', fontSize: '0.78rem' }}>
+            <strong>Two-person rule active.</strong> Orders over $500 USDC require a maker and a different checker. Requests submitted by your account cannot be approved by you. <Link href="/dashboard/settings" style={{ color: 'inherit', textDecoration: 'underline' }}>Review organisation policy settings</Link>.
+            <button aria-label="Dismiss two-person rule alert" onClick={() => { sessionStorage.setItem('stellar_card.two_person_banner_dismissed', '1'); setBannerDismissed(true); }} style={{ position: 'absolute', top: 8, right: 10, border: 0, background: 'transparent', color: 'inherit', cursor: 'pointer', fontSize: '1rem' }}>×</button>
+          </div>
         </div>
       )}
       <Card padding={0}>
         {approvals.length === 0 ? <EmptyState title="No pending approvals" description="Orders that exceed an agent's approval threshold will land here for review." /> : (
           <div style={{ overflowX: 'auto' }}>
             <table>
-              <thead><tr><th aria-label="Select" /><th>Agent</th><th>Order</th><th>Amount</th><th>Risk</th><th>Requested</th><th>Expires</th><th>Decision</th></tr></thead>
+              <thead><tr><th><input type="checkbox" aria-label="Select all low-risk approvals" checked={lowRisk.length > 0 && lowRisk.every((a) => selected.includes(a.id))} onChange={(event) => setSelected(event.target.checked ? lowRisk.map((a) => a.id) : [])} /></th><th>Agent</th><th>Order</th><th>Amount</th><th>Risk</th><th>Requested</th><th>Expires</th><th>Decision</th></tr></thead>
               <tbody>{approvals.map((a) => {
                 const conflict = violatesTwoPersonRule(a, user);
                 const low = lowRiskIds.has(a.id);
@@ -119,6 +127,13 @@ export default function ApprovalsPage() {
           </div>
         )}
       </Card>
+      <Modal open={batchOpen} onClose={() => setBatchOpen(false)} title="Approve selected orders" role="alertdialog" description="Confirm the low-risk approval batch before submitting it.">
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+          <p style={{ margin: 0, color: 'var(--fg-dim)', fontSize: '0.8rem' }}>{selected.length} low-risk order{selected.length === 1 ? '' : 's'} selected for approval.</p>
+          <strong style={{ fontFamily: 'var(--font-mono)', fontSize: '1.1rem' }}>{formatUsd(approvals.filter((a) => selected.includes(a.id)).reduce((sum, a) => sum + Number(a.amount_usdc), 0))} total</strong>
+          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '0.5rem' }}><Button onClick={() => setBatchOpen(false)}>Cancel</Button><Button variant="primary" disabled={busy} onClick={approveSelected}>Approve batch</Button></div>
+        </div>
+      </Modal>
       <Modal open={!!rejectTarget} onClose={() => setRejectTarget(null)} title="Reject order" role="alertdialog" description="A reason is required so the requester and audit log understand this decision.">
         <div style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
           <label htmlFor="rejection-reason">Rejection reason</label>
