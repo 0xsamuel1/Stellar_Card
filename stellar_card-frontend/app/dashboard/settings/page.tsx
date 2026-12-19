@@ -14,6 +14,7 @@ import { useToast } from '../_ui/Toast';
 import { applyTheme, loadTheme, saveTheme, type Theme } from '../_ui/theme';
 import { timeAgo } from '../_lib/format';
 import { fetchPlatformWallet } from '../_lib/api';
+import { MerchantPolicyCard } from '../_ui/MerchantPolicyCard';\nimport { TeamPermissionsCard } from '../_ui/TeamPermissionsCard';
 
 const NOTIF_PREF_KEY = 'stellar_card.notifications';
 const DENSITY_KEY = 'stellar_card.density';
@@ -31,7 +32,7 @@ const DEFAULT_NOTIF: NotifPrefs = {
 };
 
 export default function SettingsPage() {
-  const { user, info } = useDashboard();
+  const { user, info, agents } = useDashboard();
   const isPlatformOwner = !!user?.is_platform_owner;
   const toast = useToast();
 
@@ -273,6 +274,8 @@ export default function SettingsPage() {
           />
         </div>
       </Card>
+
+      <MerchantPolicyCard agents={agents} />\n\n      <TeamPermissionsCard currentEmail={user?.email} currentRole={user?.role} />
 
       <Card title="Local data" padding="1.25rem 1.5rem">
         <div

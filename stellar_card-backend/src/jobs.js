@@ -1,13 +1,21 @@
 // @ts-check
 // Background jobs — run on startup and on a repeating interval.
 // Handles order expiry, stuck-order recovery, and unmatched payment refunds.
+// Scheduler failures (any sub-job, the funding-check guard, or the alert
+// evaluator) are also mirrored to Sentry via reportSchedulerError below —
+// see the comment on _reportError for why that hook exists.
 
+const fs = require('fs');
+const path = require('path');
+const zlib = require('zlib');
 const db = require('./db');
 const logger = require('./lib/logger');
+const { recordAudit } = require('./lib/audit');
+const { withOpenedCard } = require('./lib/card-vault');
 const {
   fireWebhook,
-  WEBHOOK_RETRY_DELAYS_MS,
-  MAX_WEBHOOK_ATTEMPTS,
+  getWebhookMaxAttempts,
+  getWebhookRetryDelay,
   refundOrQuarantine,
 } = require('./fulfillment');
 const vccClient = require('./vcc-client');
@@ -18,6 +26,62 @@ const vccClient = require('./vcc-client');
 // untestable without a full patchCache refactor.
 const xlmSender = require('./payments/xlm-sender');
 const { recordDecision } = require('./policy');
+const sentryConfig = require('./lib/sentry-config');
+
+// Test hooks + scheduler error reporting (Part 4 of the Sentry
+// monitoring rollout).
+//
+// Background jobs run outside any Express request scope, so the
+// request/error middleware pair in app.js never sees them and index.js
+// only captures process-level uncaught exceptions and unhandled
+// rejections. A sub-job that throws inside _runSubJob's isolating
+// try/catch therefore stayed invisible in Sentry — ops only had the
+// `jobs.subjob_failed` bizEvent. reportSchedulerError closes that gap
+// by forwarding the original error object (with its stack) plus a
+// `subjob` tag to Sentry on every scheduler failure sink below.
+//
+// _reportError defaults to a thin delegate over
+// sentryConfig.captureException, which is itself a no-op until
+// initSentry() succeeds — so this costs one function call per failure
+// when Sentry is off and needs no NODE_ENV branching at the call
+// sites. Tests inject a recorder via _setErrorReporter (same precedent
+// as src/mpp/verify.js::_setRpcServer): initializing the real SDK is a
+// process-global, one-way side effect the suite deliberately never
+// performs (see test/unit/sentry-config.test.js), so the production
+// binding is unobservable in tests without the hook.
+/** @type {(err: unknown, ctx: { tags?: Record<string, string>, extra?: Record<string, unknown> }) => unknown} */
+let _reportError = (err, ctx) => sentryConfig.captureException(err, ctx);
+
+/**
+ * Inject a stub error reporter for tests. Not for production use.
+ * @param {(err: unknown, ctx: { tags?: Record<string, string>, extra?: Record<string, unknown> }) => unknown} fn
+ */
+function _setErrorReporter(fn) {
+  _reportError = fn;
+}
+
+/** Restore the production Sentry reporter. */
+function _resetErrorReporter() {
+  _reportError = (err, ctx) => sentryConfig.captureException(err, ctx);
+}
+
+/**
+ * Forward a scheduler failure to Sentry. Never throws — reporting must
+ * never crash the job loop, so callers can invoke this unconditionally
+ * next to their existing console.error / bizEvent handling.
+ * @param {unknown} err
+ * @param {string} subjob
+ */
+function reportSchedulerError(err, subjob) {
+  try {
+    _reportError(err, {
+      tags: { area: 'scheduler', subjob },
+      extra: { message: err instanceof Error ? err.message : String(err) },
+    });
+  } catch {
+    /* observability must never crash the job loop */
+  }
+}
 
 // Reconciler timings. After RETRY_AFTER_MS we retry a stuck step. After
 // FAIL_AFTER_MS **and** vcc confirms the job isn't making progress, we hard-
@@ -186,7 +250,7 @@ async function expireStaleOrders() {
     db
       .prepare(
         `
-    SELECT o.*, k.webhook_secret, k.default_webhook_url
+    SELECT o.*, k.webhook_secret, k.default_webhook_url, k.webhook_event_filter
     FROM orders o
     LEFT JOIN api_keys k ON o.api_key_id = k.id
     WHERE o.status = 'expired' AND o.updated_at = ?
@@ -210,8 +274,90 @@ async function expireStaleOrders() {
           note: 'Payment window expired. No funds were taken.',
         },
         order.webhook_secret || null,
+        order.webhook_event_filter ?? null,
       ).catch(() => {});
     }
+  }
+}
+
+// ── Stale unconfirmed transaction sweep (#953) ───────────────────────────────
+//
+// pending_payment orders older than 30 minutes have almost certainly been
+// abandoned by the agent (network hiccup, closed browser, stale wallet
+// session). Keeping them open inflates the in-flight count, blocks
+// idempotency keys, and confuses the reconcile path. This worker marks
+// them EXPIRED so resources are released promptly.
+//
+// The 2-hour expiry in expireStaleOrders() is the final safety net.
+// This 30-minute sweep is an earlier, faster release for unambiguously
+// stale rows — ones that have never received any payment confirmation.
+// We only target orders with NO vcc_job_id (the vcc job is created the
+// moment the agent calls GET /v1/pay, so a non-null vcc_job_id means
+// the agent at least started the payment path and deserves the full
+// 2-hour window for the Stellar tx to confirm).
+//
+// Runs as a sub-job on the existing 5-minute JOBS_INTERVAL_MS tick so no
+// new interval is needed.
+
+const STALE_UNCONFIRMED_WINDOW_MS = 30 * 60 * 1000; // 30 minutes
+
+async function sweepStaleUnconfirmedTransactions() {
+  const { emitOrderExpired } = require('./lib/event-bus');
+  const { recordAudit } = require('./lib/audit');
+
+  const now = new Date().toISOString();
+  const cutoff = new Date(Date.now() - STALE_UNCONFIRMED_WINDOW_MS).toISOString();
+  const reason = 'Unconfirmed payment window expired after 30 minutes — no payment received';
+
+  // Atomic UPDATE-then-SELECT pattern (same as expireStaleOrders F1-expire):
+  // UPDATE first with a unique marker timestamp, then SELECT on that marker
+  // so we only process rows we actually flipped — not rows a concurrent
+  // path already moved to a terminal state.
+  const result = db
+    .prepare(
+      `UPDATE orders SET status = 'expired', updated_at = ?
+       WHERE status = 'pending_payment'
+         AND vcc_job_id IS NULL
+         AND datetime(created_at) < datetime(?)`,
+    )
+    .run(now, cutoff);
+
+  if (result.changes === 0) return;
+
+  const expired = /** @type {any[]} */ (
+    db
+      .prepare(
+        `SELECT o.id, o.api_key_id, k.dashboard_id
+         FROM orders o
+         LEFT JOIN api_keys k ON o.api_key_id = k.id
+         WHERE o.status = 'expired' AND o.updated_at = ?`,
+      )
+      .all(now)
+  );
+
+  log(`sweep: expired ${result.changes} stale unconfirmed order(s) (>30 min, no payment)`);
+
+  for (const order of expired) {
+    // Audit trail — permanent record of the system-initiated transition.
+    if (order.dashboard_id) {
+      recordAudit({
+        dashboardId: order.dashboard_id,
+        actor: null,
+        action: 'order.expired.stale_unconfirmed',
+        resourceType: 'order',
+        resourceId: order.id,
+        details: { reason, cutoff_iso: cutoff },
+      });
+    }
+
+    // Emit order-expiration event so SSE subscribers and any future
+    // webhook fan-out can react without polling.
+    emitOrderExpired({
+      order_id: order.id,
+      api_key_id: order.api_key_id ?? null,
+      reason,
+      expired_at: now,
+    });
   }
 }
 
@@ -376,15 +522,18 @@ async function reconcileOrderingFulfillment() {
     }
 
     // Claim this attempt atomically so two overlapping job ticks don't both retry.
+    // #979: also require the updated_at version we read. If payment-handler
+    // took the pay lock since our SELECT (it bumps updated_at), it owns the
+    // payment and this claim must fail rather than pay CTX a second time.
     const claim = db
       .prepare(
         `
       UPDATE orders
       SET fulfillment_attempt = fulfillment_attempt + 1, updated_at = ?
-      WHERE id = ? AND status = 'ordering' AND fulfillment_attempt = ?
+      WHERE id = ? AND status = 'ordering' AND fulfillment_attempt = ? AND updated_at = ?
     `,
       )
-      .run(new Date().toISOString(), order.id, order.fulfillment_attempt);
+      .run(new Date().toISOString(), order.id, order.fulfillment_attempt, order.updated_at);
     if (claim.changes === 0) {
       log(`  ${shortId} — skipped (claim lost to concurrent retry)`);
       continue;
@@ -664,7 +813,8 @@ async function reconcileRefundQuarantine() {
 }
 
 // Retry pending webhook deliveries with exponential backoff.
-// Picks up rows where next_attempt <= now, attempts < MAX_WEBHOOK_ATTEMPTS, delivered = 0.
+// Picks up rows where next_attempt <= now, attempts <= WEBHOOK_MAX_ATTEMPTS
+// (env-tunable, default 3), delivered = 0.
 async function retryWebhooks() {
   const now = new Date().toISOString();
   const rows = /** @type {any[]} */ (
@@ -677,7 +827,7 @@ async function retryWebhooks() {
       AND next_attempt <= ?
   `,
       )
-      .all(MAX_WEBHOOK_ATTEMPTS, now)
+      .all(getWebhookMaxAttempts(), now)
   );
 
   if (rows.length === 0) return;
@@ -743,7 +893,7 @@ async function retryWebhooks() {
                 `UPDATE webhook_queue
                  SET attempts = ?, last_error = ?, next_attempt = ?
                  WHERE id = ?`,
-              ).run(MAX_WEBHOOK_ATTEMPTS + 1, `vault_open_failed: ${vaultMsg}`, now, row.id);
+              ).run(getWebhookMaxAttempts() + 1, `vault_open_failed: ${vaultMsg}`, now, row.id);
               return; // Skip the fire, skip the delivery catch path.
             }
           }
@@ -753,10 +903,23 @@ async function retryWebhooks() {
         log(`  webhook ${row.id.slice(0, 8)} delivered`);
       } catch (err) {
         const nextAttempts = row.attempts + 1;
-        // Index by current attempts (not next) so delays map correctly:
-        // attempts=1→delay[1]=5m, attempts=2→delay[2]=30m, attempts=3→delay[3]=null→abandon
-        const delayMs = WEBHOOK_RETRY_DELAYS_MS[row.attempts] ?? null;
-        if (delayMs === null || nextAttempts > MAX_WEBHOOK_ATTEMPTS) {
+        // Go through getWebhookRetryDelay rather than indexing the array
+        // directly: the helper is the unit-tested backoff, and it is the only
+        // one that guarantees a finite delay. `new Date(Date.now() + NaN)
+        // .toISOString()` throws, and that throw is inside this catch — so the
+        // UPDATE below would never run and the row would retry forever.
+        //
+        // The abandon ceiling comes from getWebhookMaxAttempts() (the same
+        // env-tunable config the delays read), so the ladder length and its
+        // delays can never disagree.
+        //
+        // The previous comment here claimed "attempts=1→5m, attempts=2→30m",
+        // which has not matched WEBHOOK_RETRY_DELAYS_MS ([30s, 60s, 120s])
+        // for some time. Actual default schedule: attempts=1→60s, 2→120s,
+        // then abandoned.
+        const delayMs =
+          nextAttempts > getWebhookMaxAttempts() ? null : getWebhookRetryDelay(row.attempts);
+        if (delayMs === null) {
           db.prepare(
             `
           UPDATE webhook_queue SET attempts = ?, last_error = ?, next_attempt = ? WHERE id = ?
@@ -847,37 +1010,81 @@ function expireApprovalRequests() {
   }
 }
 
-// Retention sweep — purge sealed card columns after delivered orders age
-// out. Adversarial audit F1: even sealed, the longer card data sits at
-// rest the larger the at-rest blast radius. vcc already does its own
-// retention sweep on the encrypted upstream copy; this is the stellar_card
-// mirror so both stores converge on "delete the PAN once the agent
-// no longer needs it from us".
-//
-// Default retention: 30 days. Tuned via CARD_RETENTION_DAYS. Card_brand
-// stays — it isn't sensitive and is useful for analytics.
-//
-// Adversarial audit F2-prune: filter on `card_number IS NOT NULL`
-// rather than `status = 'delivered'`. Today the vcc-callback flow
-// only ever writes card data on the delivered transition, so the
-// status filter is equivalent — but any future admin-override path
-// that leaves card data on a non-delivered row (e.g. a manual
-// refund post-delivery) would silently skip the purge and leak
-// PAN/CVV past its TTL. Filtering on the presence of card data
-// makes the privacy objective unambiguous.
-function purgeOldCards() {
-  const days = parseRetentionDays('CARD_RETENTION_DAYS', 30);
-  const result = db
+// PCI retention: card data is removed 90 days after the card's expiry month.
+// card_expiry is sealed, so inspect it through withOpenedCard; that helper
+// zeroizes the decrypted buffers immediately after the date check.
+const CARD_DATA_RETENTION_MS = 90 * 24 * 60 * 60 * 1000;
+
+function isPastCardRetention(expiryBuffer, nowMs) {
+  if (!expiryBuffer) return false;
+  const match = expiryBuffer
+    .toString('utf8')
+    .trim()
+    .match(/^(0[1-9]|1[0-2])\/(\d{2}|\d{4})$/);
+  if (!match) return false;
+
+  const month = Number(match[1]);
+  const year = match[2].length === 2 ? 2000 + Number(match[2]) : Number(match[2]);
+  const expiresAt = Date.UTC(year, month, 0, 23, 59, 59, 999);
+  return nowMs > expiresAt + CARD_DATA_RETENTION_MS;
+}
+
+async function purgeOldCards(now = new Date()) {
+  const rows = db
     .prepare(
-      `
-    UPDATE orders
-    SET card_number = NULL, card_cvv = NULL, card_expiry = NULL
-    WHERE card_number IS NOT NULL
-      AND datetime(updated_at) < datetime('now', ?)
-  `,
+      `SELECT id, card_number, card_cvv, card_expiry
+       FROM orders
+       WHERE card_number IS NOT NULL OR card_cvv IS NOT NULL OR card_expiry IS NOT NULL`,
     )
-    .run(`-${days} days`);
-  if (result.changes > 0) log(`purged card data on ${result.changes} order(s)`);
+    .all();
+  const nowMs = now.getTime();
+  const expiredRows = [];
+
+  for (const row of rows) {
+    const shouldPurge = await withOpenedCard(row, ({ expiry }) =>
+      isPastCardRetention(expiry, nowMs),
+    );
+    if (shouldPurge) expiredRows.push(row);
+  }
+
+  const updateCard = db.prepare(
+    `UPDATE orders
+     SET card_number = NULL, card_cvv = NULL, card_expiry = NULL
+     WHERE id = ? AND card_number IS ? AND card_cvv IS ? AND card_expiry IS ?`,
+  );
+  const countAudit = db.prepare(
+    `SELECT COUNT(*) AS n FROM audit_log
+     WHERE action = 'compliance.card_data_purged' AND resource_id = ?`,
+  );
+  const purgeAndAudit = db.transaction(() => {
+    let purged = 0;
+    for (const row of expiredRows) {
+      const result = updateCard.run(row.id, row.card_number, row.card_cvv, row.card_expiry);
+      if (result.changes === 0) continue;
+
+      const before = countAudit.get(row.id).n;
+      recordAudit({
+        dashboardId: 'system',
+        actor: { email: 'card-retention-job', role: 'system' },
+        action: 'compliance.card_data_purged',
+        resourceType: 'order',
+        resourceId: row.id,
+        details: {
+          retention_days: 90,
+          fields: ['card_number', 'card_cvv', 'card_expiry'],
+        },
+      });
+      if (countAudit.get(row.id).n !== before + 1) {
+        throw new Error(`card purge audit entry was not persisted for order ${row.id}`);
+      }
+      purged += 1;
+    }
+    return purged;
+  });
+
+  const purged = purgeAndAudit();
+  if (purged > 0) log(`purged expired card data on ${purged} order(s)`);
+  return purged;
 }
 
 // Clean up expired idempotency keys older than 24 hours
@@ -936,6 +1143,22 @@ function pruneExpiredAgentClaims() {
   if (result.changes > 0) log(`pruned ${result.changes} stale agent claim(s)`);
 }
 
+// Purge expired MPP agent payment challenges. The in-process TTL worker in
+// src/mpp/challenge.js handles the steady-state sweep; this sub-job is the
+// belt-and-braces pass that runs on the scheduler tick so a challenge can
+// never outlive its 15-minute TTL even if the worker was never started (or
+// died). purgeExpiredChallenges() is idempotent and returns the number of
+// entries removed from the in-memory store.
+function pruneExpiredMppChallenges() {
+  const { purgeExpiredChallenges } = require('./mpp/challenge');
+  const purged = purgeExpiredChallenges();
+  if (purged > 0) {
+    log(`pruned ${purged} expired MPP challenge(s)`);
+    logger.event('mpp.challenges_purged', { count: purged, via: 'scheduler' });
+  }
+  return purged;
+}
+
 // Delete webhook_deliveries rows older than WEBHOOK_LOG_RETENTION_DAYS
 // (default 30). The table is a debugging / replay surface for
 // operators — the recent window is useful, the historical tail is
@@ -970,9 +1193,8 @@ function prunePolicyDecisions() {
 //   - values over MAX_RETENTION_DAYS (defense against an env typo
 //     producing an astronomical value that flips the WHERE clause)
 // Invalid input logs a one-time warning and falls back to `defaultDays`.
-// This is the F1-prune fix: every retention knob is now safe under
-// misconfiguration instead of silently destroying card data or silently
-// not pruning at all.
+// This guards configurable retention jobs against destructive or disabled
+// pruning when an environment value is malformed.
 const MIN_RETENTION_DAYS = 1;
 const MAX_RETENTION_DAYS = 3650; // 10 years
 const _warnedRetentionKeys = new Set();
@@ -1188,6 +1410,10 @@ async function _runSubJob(name, fn) {
         subjob: name,
         error: msg,
       });
+      // Part 4: mirror the failure into Sentry with the sub-job name
+      // as a tag so per-job breakage is visible, groupable, and
+      // alertable there — not just in the bizEvent stream.
+      reportSchedulerError(err, name);
     } catch {
       /* observability must never crash the job loop */
     }
@@ -1206,6 +1432,7 @@ async function runJobs() {
     // parallel) because several of these hold brief write locks and
     // we don't want them racing each other for BEGIN IMMEDIATE.
     await _runSubJob('expireStaleOrders', expireStaleOrders);
+    await _runSubJob('sweepStaleUnconfirmedTransactions', sweepStaleUnconfirmedTransactions);
     await _runSubJob('expireApprovalRequests', async () => expireApprovalRequests());
     await _runSubJob('reconcileOrderingFulfillment', reconcileOrderingFulfillment);
     await _runSubJob('recoverStuckOrders', recoverStuckOrders);
@@ -1217,6 +1444,7 @@ async function runJobs() {
     await _runSubJob('pruneExpiredAgentClaims', async () => pruneExpiredAgentClaims());
     await _runSubJob('pruneWebhookDeliveries', async () => pruneWebhookDeliveries());
     await _runSubJob('prunePolicyDecisions', async () => prunePolicyDecisions());
+    await _runSubJob('pruneExpiredMppChallenges', async () => pruneExpiredMppChallenges());
     await _runSubJob('purgeOldCards', async () => purgeOldCards());
   } finally {
     jobsRunning = false;
@@ -1237,9 +1465,350 @@ async function checkAgentFundingStatusGuarded() {
     await checkAgentFundingStatus();
   } catch (err) {
     console.error(`[jobs] funding check error: ${err.message}`);
+    // Part 4: same Sentry mirroring as _runSubJob — the funding check
+    // runs on its own fast interval outside the sub-job chain.
+    reportSchedulerError(err, 'checkAgentFundingStatus');
   } finally {
     fundingCheckRunning = false;
   }
+}
+
+// ── Database backup (#993) ────────────────────────────────────────────────────
+
+const BACKUP_DIR = process.env.BACKUP_DIR || path.join(process.cwd(), 'backups');
+const BACKUP_RETENTION_DAYS = 14;
+const BACKUP_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24 h
+
+/**
+ * Create a timestamped Gzip-compressed snapshot of the SQLite database.
+ * Uses better-sqlite3's non-blocking .backup() API so reads/writes on the
+ * main connection continue while the snapshot is taken. The raw snapshot is
+ * piped through zlib.createGzip() and written to
+ * backups/db-backup-YYYY-MM-DD.sqlite.gz.
+ *
+ * Returns the path of the archive on success, throws on any I/O failure.
+ */
+async function backupDatabase() {
+  fs.mkdirSync(BACKUP_DIR, { recursive: true });
+
+  const date = new Date().toISOString().slice(0, 10); // YYYY-MM-DD
+  const tmpPath = path.join(BACKUP_DIR, `db-backup-${date}.sqlite.tmp`);
+  const gzPath = path.join(BACKUP_DIR, `db-backup-${date}.sqlite.gz`);
+
+  // Non-blocking online snapshot via better-sqlite3.
+  await db.backup(tmpPath);
+
+  // Compress the snapshot and remove the uncompressed temp file.
+  await new Promise((resolve, reject) => {
+    const src = fs.createReadStream(tmpPath);
+    const dst = fs.createWriteStream(gzPath);
+    const gz = zlib.createGzip();
+    src.on('error', reject);
+    gz.on('error', reject);
+    dst.on('error', reject);
+    dst.on('finish', resolve);
+    src.pipe(gz).pipe(dst);
+  });
+
+  fs.unlinkSync(tmpPath);
+  return gzPath;
+}
+
+/**
+ * Remove backup archives older than BACKUP_RETENTION_DAYS from BACKUP_DIR.
+ * Returns the list of pruned file paths.
+ */
+function pruneOldBackups() {
+  if (!fs.existsSync(BACKUP_DIR)) return [];
+
+  const cutoff = Date.now() - BACKUP_RETENTION_DAYS * 24 * 60 * 60 * 1000;
+  const pruned = [];
+
+  for (const file of fs.readdirSync(BACKUP_DIR)) {
+    if (!file.startsWith('db-backup-') || !file.endsWith('.sqlite.gz')) continue;
+    const full = path.join(BACKUP_DIR, file);
+    try {
+      const { mtimeMs } = fs.statSync(full);
+      if (mtimeMs < cutoff) {
+        fs.unlinkSync(full);
+        pruned.push(full);
+      }
+    } catch {
+      // File may have been removed concurrently — ignore.
+    }
+  }
+
+  return pruned;
+}
+
+/**
+ * Guarded wrapper run on the daily backup interval. Never throws so a single
+ * backup failure cannot crash the job loop.
+ */
+async function runDatabaseBackup() {
+  try {
+    const archive = await backupDatabase();
+    log(`db backup created: ${archive}`);
+  } catch (err) {
+    log(`db backup failed: ${err instanceof Error ? err.message : String(err)}`);
+    reportSchedulerError(err, 'databaseBackup');
+  }
+
+  try {
+    const pruned = pruneOldBackups();
+    if (pruned.length > 0) log(`db backup pruned ${pruned.length} old archive(s)`);
+  } catch (err) {
+    log(`db backup prune failed: ${err instanceof Error ? err.message : String(err)}`);
+    reportSchedulerError(err, 'databaseBackupPrune');
+  }
+}
+
+// ── Hourly card balance sync (#958) ──────────────────────────────────────────
+//
+// Pulls authoritative authorized balances from the VCC issuer for every
+// active card created in the last 30 days, then reconciles our local
+// remaining_balance / settled_spend columns against it. Runs hourly.
+//
+// Why a separate job rather than folding into runJobs: the VCC balance
+// endpoint is a batch API with its own rate limits and a much slower
+// cadence than the 5-minute reconciler tick. Keeping it on its own
+// interval means a slow/degraded VCC balance endpoint can't stretch the
+// main reconciler tick, and the batch size can be tuned independently.
+//
+// Depletion detection: we only fire the webhook on the *transition* to
+// zero (previous remaining_balance > 0 → new remaining_balance <= 0).
+// Firing on every tick where balance is zero would spam the agent with
+// duplicate notifications for a card that's been empty for days.
+const CARD_BALANCE_SYNC_WINDOW_DAYS = 30;
+const CARD_BALANCE_SYNC_BATCH_SIZE = parseInt(
+  process.env.CARD_BALANCE_SYNC_BATCH_SIZE || '50',
+  10,
+);
+
+/**
+ * Fetch authoritative balances for a batch of card ids from the VCC
+ * provider. Returns a map of cardId → { remaining_balance, settled_spend }.
+ * Throws on transport failure so the caller can skip the DB update and
+ * retry on the next tick.
+ *
+ * @param {string[]} cardIds
+ * @returns {Promise<Map<string, { remaining_balance: number, settled_spend: number }>>}
+ */
+async function fetchVccCardBalances(cardIds) {
+  const result = new Map();
+  if (cardIds.length === 0) return result;
+
+  // vcc-client exposes getCardBalances as the batch endpoint. Kept as a
+  // single call per batch (not per-card) to respect the provider's
+  // documented batch contract and minimise round-trips.
+  const response = await vccClient.getCardBalances(cardIds);
+  const balances = Array.isArray(response?.balances) ? response.balances : [];
+  for (const entry of balances) {
+    if (!entry || typeof entry.card_id !== 'string') continue;
+    const remaining = Number(entry.remaining_balance);
+    const settled = Number(entry.settled_spend);
+    if (!Number.isFinite(remaining) || !Number.isFinite(settled)) continue;
+    result.set(entry.card_id, {
+      remaining_balance: remaining,
+      settled_spend: settled,
+    });
+  }
+  return result;
+}
+
+/**
+ * Sync authorized balances for active cards created in the last 30 days.
+ * Updates remaining_balance and settled_spend in a single transaction and
+ * fires a depletion webhook for any card that transitioned to zero.
+ *
+ * @param {{ now?: Date }} [opts]
+ * @returns {Promise<{ synced: number, depleted: number }>}
+ */
+async function syncCardBalances(opts = {}) {
+  const now = opts.now || new Date();
+  const cutoff = new Date(
+    now.getTime() - CARD_BALANCE_SYNC_WINDOW_DAYS * 24 * 60 * 60 * 1000,
+  ).toISOString();
+
+  // "Active" = the card has been issued (card_number populated) and the
+  // order hasn't been refunded/failed. We deliberately exclude
+  // pending_manual_recovery rows — those are under operator review and
+  // their balance is not authoritative until the review resolves.
+  const cards = /** @type {any[]} */ (
+    db
+      .prepare(
+        `SELECT o.id, o.api_key_id, o.remaining_balance, o.settled_spend,
+                o.vcc_card_id, k.webhook_secret, k.default_webhook_url,
+                k.webhook_event_filter
+         FROM orders o
+         LEFT JOIN api_keys k ON o.api_key_id = k.id
+         WHERE o.vcc_card_id IS NOT NULL
+           AND o.card_number IS NOT NULL
+           AND o.status IN ('delivered', 'completed')
+           AND datetime(o.created_at) >= datetime(?)`,
+      )
+      .all(cutoff)
+  );
+
+  if (cards.length === 0) return { synced: 0, depleted: 0 };
+
+  // Batch the VCC calls. A single failed batch is logged and skipped —
+  // the next hourly tick will retry it. We never abort the whole sync
+  // because one batch's transport error shouldn't block the others.
+  const updates = [];
+  const depleted = [];
+  for (let i = 0; i < cards.length; i += CARD_BALANCE_SYNC_BATCH_SIZE) {
+    const batch = cards.slice(i, i + CARD_BALANCE_SYNC_BATCH_SIZE);
+    const cardIds = batch.map((c) => c.vcc_card_id);
+    let balances;
+    try {
+      balances = await fetchVccCardBalances(cardIds);
+    } catch (err) {
+      log(
+        `card-balance-sync: batch ${i / CARD_BALANCE_SYNC_BATCH_SIZE} failed: ` +
+          `${err instanceof Error ? err.message : String(err)}`,
+      );
+      continue;
+    }
+    for (const card of batch) {
+      const next = balances.get(card.vcc_card_id);
+      if (!next) continue;
+      const prevRemaining = Number(card.remaining_balance) || 0;
+      updates.push({
+        id: card.id,
+        remaining_balance: next.remaining_balance,
+        settled_spend: next.settled_spend,
+      });
+      // Transition-to-zero detection: only fire when the card had a
+      // positive balance before and is now at/below zero.
+      if (prevRemaining > 0 && next.remaining_balance <= 0) {
+        depleted.push(card);
+      }
+    }
+  }
+
+  if (updates.length > 0) {
+    const stmt = db.prepare(
+      `UPDATE orders
+       SET remaining_balance = ?, settled_spend = ?, updated_at = ?
+       WHERE id = ?`,
+    );
+    const nowIso = now.toISOString();
+    const applyAll = db.transaction((rows) => {
+      for (const row of rows) {
+        stmt.run(row.remaining_balance, row.settled_spend, nowIso, row.id);
+      }
+    });
+    applyAll(updates);
+  }
+
+  // Fire depletion webhooks outside the transaction so a slow endpoint
+  // can't hold the write lock. fireWebhook is fire-and-forget here —
+  // failures are logged but don't fail the sync.
+  for (const card of depleted) {
+    const webhookUrl = card.default_webhook_url;
+    if (!webhookUrl) continue;
+    const payload = {
+      order_id: card.id,
+      status: 'card_depleted',
+      phase: 'card_depleted',
+      note: 'Virtual card balance has been depleted to zero.',
+    };
+    fireWebhook(webhookUrl, payload, card.webhook_secret || null, null).catch((err) =>
+      log(
+        `card-balance-sync: depletion webhook for ${card.id.slice(0, 8)} failed: ` +
+          `${err instanceof Error ? err.message : String(err)}`,
+      ),
+    );
+    logger.event('card.balance_depleted', {
+      order_id: card.id,
+      vcc_card_id: card.vcc_card_id,
+    });
+  }
+
+  if (updates.length > 0) {
+    log(`card-balance-sync: synced ${updates.length} card(s), ${depleted.length} depleted`);
+  }
+  return { synced: updates.length, depleted: depleted.length };
+}
+
+// Mutex for the hourly card-balance sync, same rationale as jobsRunning:
+// setInterval doesn't await async callbacks, so a slow VCC batch could
+// stack concurrent executions.
+let cardBalanceSyncRunning = false;
+
+async function syncCardBalancesGuarded() {
+  if (cardBalanceSyncRunning) {
+    log('card-balance-sync: previous tick still in flight — skipping');
+    return;
+  }
+  cardBalanceSyncRunning = true;
+  try {
+    await syncCardBalances();
+  } catch (err) {
+    log(`card-balance-sync error: ${err instanceof Error ? err.message : String(err)}`);
+    reportSchedulerError(err, 'syncCardBalances');
+  } finally {
+    cardBalanceSyncRunning = false;
+  }
+}
+
+// ── Interval registry ─────────────────────────────────────────────────────────
+=======
+
+// ── Nightly daily-stats job (issue #1008) ────────────────────────────────────
+//
+// Fires at 00:05 UTC every night, aggregates delivered orders for the
+// previous calendar day, and caches results in daily_stats via
+// stats.computeDailyStats(). The 5-minute offset avoids races with
+// midnight order-expiry and webhook-retry ticks.
+//
+// msUntilNext0005UTC computes the delay to the next 00:05 UTC so the
+// first setTimeout fires at the right wall-clock time regardless of when
+// the process starts.
+
+/**
+ * @param {number} [now]  Injected clock ms for tests.
+ * @returns {number}  Milliseconds until the next 00:05 UTC.
+ */
+function msUntilNext0005UTC(now = Date.now()) {
+  const d = new Date(now);
+  // Advance to tomorrow if we're already past 00:05 today.
+  const target = new Date(
+    Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), 0, 5, 0, 0),
+  );
+  if (target.getTime() <= now) target.setUTCDate(target.getUTCDate() + 1);
+  return target.getTime() - now;
+}
+
+async function runDailyStats() {
+  try {
+    const { computeDailyStats } = require('./lib/stats');
+    // Aggregate yesterday (the day that just finished at midnight).
+    const yesterday = new Date(Date.now() - 24 * 60 * 60 * 1000)
+      .toISOString()
+      .slice(0, 10);
+    const result = computeDailyStats(yesterday);
+    log(
+      `daily-stats computed date=${result.date} orders=${result.total_orders} ` +
+        `volume=${result.total_volume} fees=${result.total_fees}`,
+    );
+  } catch (err) {
+    log(`daily-stats error: ${err instanceof Error ? err.message : String(err)}`);
+    reportSchedulerError(err, 'runDailyStats');
+  }
+}
+
+function scheduleDailyStats() {
+  const delay = msUntilNext0005UTC();
+  const t = setTimeout(async () => {
+    await runDailyStats();
+    // After the first fire, repeat every 24 h.
+    _jobIntervals.push(setInterval(runDailyStats, 24 * 60 * 60 * 1000));
+  }, delay);
+  // Store the initial timeout so stopJobs can cancel it if the process
+  // shuts down before it fires.
+  _jobIntervals.push(/** @type {any} */ (t));
 }
 
 // Track every interval scheduled by startJobs() so the process
@@ -1272,15 +1841,40 @@ function startJobs() {
   // Discord on new firings, persists history. Cheap + bounded, runs in
   // the same process as everything else.
   const ALERT_INTERVAL_MS = parsePositiveMs('ALERT_INTERVAL_MS', 60_000);
-  evaluateAlertsForAllDashboards().catch((err) => log(`alerts startup error: ${err.message}`));
+  evaluateAlertsForAllDashboards().catch(onAlertsError('alerts startup error'));
   _jobIntervals.push(
     setInterval(
-      () => evaluateAlertsForAllDashboards().catch((err) => log(`alerts error: ${err.message}`)),
+      () => evaluateAlertsForAllDashboards().catch(onAlertsError('alerts error')),
       ALERT_INTERVAL_MS,
     ),
   );
 
+  // Daily database backup (#993). Runs immediately on startup then every 24 h.
+  runDatabaseBackup();
+  _jobIntervals.push(
+    setInterval(() => {
+      runDatabaseBackup();
+    }, BACKUP_INTERVAL_MS),
+  );
+
+  // Nightly daily-stats aggregation — runs at 00:05 UTC every day.
+  // Schedules itself to fire at the next 00:05 UTC and then every 24 h.
+  scheduleDailyStats();
+
+  // Hourly card balance sync (#958) — pulls authoritative authorized
+  // balances from the VCC issuer for active cards created in the last
+  // 30 days and reconciles remaining_balance / settled_spend. Runs on
+  // its own hourly interval so a slow VCC balance endpoint can't
+  // stretch the 5-minute reconciler tick.
+  const CARD_BALANCE_SYNC_INTERVAL_MS = parsePositiveMs(
+    'CARD_BALANCE_SYNC_INTERVAL_MS',
+    60 * 60 * 1000,
+  );
+  syncCardBalancesGuarded();
+  _jobIntervals.push(setInterval(syncCardBalancesGuarded, CARD_BALANCE_SYNC_INTERVAL_MS));
+
   log('background jobs started');
+=======
 }
 
 // Cancel every interval started by startJobs(). Called from the
@@ -1294,6 +1888,18 @@ function stopJobs() {
     if (t) clearInterval(t);
   }
   log('background jobs stopped');
+}
+
+// Build the rejection handler for the alert-evaluator tick (Part 4).
+// Factored out of startJobs so the Sentry mirroring is unit-testable:
+// the handler logs exactly as before and forwards the error with the
+// `evaluateAlerts` subjob tag. `prefix` is the historical log prefix
+// for the tick phase ('alerts startup error' / 'alerts error').
+function onAlertsError(prefix) {
+  return (err) => {
+    log(`${prefix}: ${err instanceof Error ? err.message : String(err)}`);
+    reportSchedulerError(err, 'evaluateAlerts');
+  };
 }
 
 // Evaluate alert rules for every dashboard. Per-dashboard to honour
@@ -1315,6 +1921,7 @@ module.exports = {
   startJobs,
   stopJobs,
   expireStaleOrders,
+  sweepStaleUnconfirmedTransactions,
   expireApprovalRequests,
   reconcileOrderingFulfillment,
   recoverStuckOrders,
@@ -1326,14 +1933,34 @@ module.exports = {
   pruneExpiredAgentClaims,
   pruneWebhookDeliveries,
   prunePolicyDecisions,
+  pruneExpiredMppChallenges,
   purgeOldCards,
   // Test-only exports for the 2026-04-16 audit hardening.
   _parsePositiveMs: parsePositiveMs,
   _resetParsePositiveMsState,
   _runSubJob,
+  // Test-only Sentry reporter hooks (Part 4). See _setErrorReporter.
+  _setErrorReporter,
+  _resetErrorReporter,
+  // Test-only scheduler-sink hooks (Part 4): the funding guard and the
+  // alert-evaluator rejection handler, so their Sentry mirroring is
+  // covered without starting real intervals.
+  _checkAgentFundingStatusGuarded: checkAgentFundingStatusGuarded,
+  _onAlertsError: onAlertsError,
   runJobs,
+  backupDatabase,
+  pruneOldBackups,
+  runDatabaseBackup,
   checkAgentFundingStatus,
   _resetFundingHorizonOutageState,
   _horizonBase: horizonBase,
   _MAINNET_USDC_ISSUER: MAINNET_USDC_ISSUER,
+  // Daily-stats job exports (issue #1008).
+  _runDailyStats: runDailyStats,
+  _msUntilNext0005UTC: msUntilNext0005UTC,
+  // Hourly card balance sync (#958).
+  syncCardBalances,
+  _syncCardBalancesGuarded: syncCardBalancesGuarded,
+  _fetchVccCardBalances: fetchVccCardBalances,
+  _CARD_BALANCE_SYNC_WINDOW_DAYS: CARD_BALANCE_SYNC_WINDOW_DAYS,
 };

@@ -12,51 +12,69 @@
 // bounded-wait fulfillment handoff.
 
 const { Router } = require('express');
+const { STATUS_CODES } = require('http');
 const { rateLimit, ipKeyGenerator } = require('express-rate-limit');
 const { event: bizEvent } = require('../lib/logger');
 const { openCard } = require('../lib/card-vault');
 const { usdToXlm } = require('../payments/xlm-price');
-const { createChallenge, loadChallenge, loadOrderByReceiptId } = require('./challenge');
+const {
+  createChallenge,
+  loadChallenge,
+  loadOrderByReceiptId,
+  parseChallengeRequest,
+} = require('./challenge');
 const { buildDiscoveryDoc, buildChallengeBody, buildWwwAuthenticate } = require('./discovery');
 const { verifyAndCreateMppOrder } = require('./verify');
-const { waitForDelivery } = require('./wait-for-delivery');
-const rateLimitHandler = require('../middleware/rateLimitHandler');
+const { signCredential } = require('./credential');
+const { waitForDelivery, streamDelivery } = require('./wait-for-delivery');
 
-// Rate limiters for public endpoints
+// Rate limiters for public endpoints.
+//
+// ipKeyGenerator takes an IP string, not the request. Passing `req` returns
+// a fresh object per call, so the store never matches a previous hit and the
+// limit never trips. Always pass req.ip.
+const ipKey = (/** @type {any} */ req) => ipKeyGenerator(req.ip || 'unknown');
+
 const discoveryLimiter = rateLimit({
   windowMs: 60 * 1000,
   limit: 60,
-  keyGenerator: (/** @type {any} */ req) => ipKeyGenerator(req),
+  keyGenerator: ipKey,
   standardHeaders: 'draft-7',
   legacyHeaders: false,
-  handler: rateLimitHandler('MPP discovery rate limit exceeded. Retry in a minute.'),
+  handler: (_req, res) =>
+    sendProblem(res, 429, 'too_many_requests', 'Discovery rate limit exceeded. Retry in a minute.'),
 });
 
 const receiptLimiter = rateLimit({
   windowMs: 60 * 1000,
   limit: 60,
-  keyGenerator: (/** @type {any} */ req) => ipKeyGenerator(req),
+  keyGenerator: ipKey,
   standardHeaders: 'draft-7',
   legacyHeaders: false,
-  handler: rateLimitHandler('Receipt polling rate limit exceeded. Retry in a minute.'),
+  handler: (_req, res) =>
+    sendProblem(res, 429, 'too_many_requests', 'Receipt polling rate limit exceeded. Retry in a minute.'),
 });
 
 // Per-IP rate limit on challenge creation. An unauthenticated endpoint
 // must never be a free DoS amplifier — each GET creates a row in
 // mpp_challenges, so we need a ceiling. 30/min/IP is plenty for a
 // legitimate agent and cheap to enforce.
+// A non-numeric MPP_CHALLENGE_RATE_LIMIT must not disable the limit
+// (NaN never trips the check), so fall back to the default instead.
+const CHALLENGE_RATE_LIMIT_DEFAULT = 30;
+const challengeRateLimit = Number.parseInt(process.env.MPP_CHALLENGE_RATE_LIMIT ?? '', 10);
 const challengeLimiter = rateLimit({
   windowMs: 60 * 1000,
-  limit: parseInt(process.env.MPP_CHALLENGE_RATE_LIMIT || '30', 10),
-  keyGenerator: (/** @type {any} */ req) => ipKeyGenerator(req),
+  limit:
+    Number.isFinite(challengeRateLimit) && challengeRateLimit > 0
+      ? challengeRateLimit
+      : CHALLENGE_RATE_LIMIT_DEFAULT,
+  keyGenerator: ipKey,
   standardHeaders: 'draft-7',
   legacyHeaders: false,
-  handler: rateLimitHandler('MPP challenge rate limit exceeded. Retry in a minute.'),
+  handler: (_req, res) =>
+    sendProblem(res, 429, 'too_many_requests', 'MPP challenge rate limit exceeded. Retry in a minute.'),
 });
-
-const AMOUNT_RE = /^\d+(?:\.\d{1,2})?$/;
-const MIN_AMOUNT = 0.01;
-const MAX_AMOUNT = 10_000.0;
 
 /**
  * Build the router. Factored as a function so tests (and any future
@@ -69,8 +87,19 @@ function buildMppRouter(opts = {}) {
   const ttlMs = opts.ttlMs ?? (() => parseInt(process.env.MPP_CHALLENGE_TTL_MS || '600000', 10));
 
   // ── Discovery ─────────────────────────────────────────────────────────
+  // RFC-style discovery document. Served both at the legacy /v1-prefixed
+  // path and at the canonical /.well-known/mpp.json location. The
+  // canonical endpoint is open to any agent, so it advertises permissive
+  // CORS and a one-hour public cache.
   router.get('/.well-known/mpp', discoveryLimiter, (_req, res) => {
     res.set('Cache-Control', 'public, max-age=60');
+    return res.json(buildDiscoveryDoc());
+  });
+
+  router.get('/.well-known/mpp.json', discoveryLimiter, (_req, res) => {
+    res.set('Access-Control-Allow-Origin', '*');
+    res.set('Cache-Control', 'public, max-age=3600');
+    res.set('Content-Type', 'application/json');
     return res.json(buildDiscoveryDoc());
   });
 
@@ -79,20 +108,11 @@ function buildMppRouter(opts = {}) {
   // GET /v1/cards/visa/:amount returns 402 with the challenge. Phase 2
   // layers verification on top when Authorization: Payment is present.
   router.get('/cards/visa/:amount', challengeLimiter, async (req, res) => {
-    const amountStr = String(req.params.amount || '');
-    if (!AMOUNT_RE.test(amountStr)) {
-      return res.status(400).json({
-        error: 'invalid_amount',
-        message: 'Amount must be a decimal like "10" or "10.00" with up to 2 decimal places.',
-      });
+    const parsed = parseChallengeRequest({ amount: String(req.params.amount || '') });
+    if (!parsed.ok) {
+      return res.status(400).json({ error: parsed.error, message: parsed.message });
     }
-    const amount = parseFloat(amountStr);
-    if (!Number.isFinite(amount) || amount < MIN_AMOUNT || amount > MAX_AMOUNT) {
-      return res.status(400).json({
-        error: 'amount_out_of_bounds',
-        message: `Amount must be between ${MIN_AMOUNT} and ${MAX_AMOUNT} USDC.`,
-      });
-    }
+    const amountStr = parsed.amount;
 
     const resourcePath = `/v1/cards/visa/${amountStr}`;
     const amountUsdc = normaliseAmount(amountStr);
@@ -108,15 +128,14 @@ function buildMppRouter(opts = {}) {
         expectedAmount: amountUsdc,
       });
       if (!verdict.ok) {
+        // 410 (expired challenge) and 409 (replayed nonce) verdicts from
+        // verify.js are surfaced verbatim via sendProblem.
         const v = /** @type {any} */ (verdict);
         bizEvent('mpp.verify_rejected', {
           status: v.status,
           reason: v.reason,
         });
-        return res.status(v.status).json({
-          error: v.reason,
-          ...(v.detail && { detail: v.detail }),
-        });
+        return sendProblem(res, v.status, v.reason, v.detail);
       }
       return handleDeliveryForVerdict(req, res, verdict);
     }
@@ -157,10 +176,12 @@ function buildMppRouter(opts = {}) {
   router.get('/mpp/receipts/:id', receiptLimiter, (req, res) => {
     const row = loadOrderByReceiptId(String(req.params.id));
     if (!row) {
-      return res.status(404).json({
-        error: 'receipt_not_found',
-        message: 'No receipt matches this id. It may have expired or never existed.',
-      });
+      return sendProblem(
+        res,
+        404,
+        'receipt_not_found',
+        'No receipt matches this id. It may have expired or never existed.',
+      );
     }
     if (row.status === 'delivered') {
       return res
@@ -175,18 +196,52 @@ function buildMppRouter(opts = {}) {
         });
     }
     if (row.status === 'failed') {
-      return res.status(502).json({
-        state: 'failed',
-        receipt_id: req.params.id,
-        order_id: row.id,
-        message: 'Fulfillment failed. Funds are being refunded to the sender address.',
-      });
+      return sendProblem(
+        res,
+        502,
+        'fulfillment_failed',
+        'Fulfillment failed. Funds are being refunded to the sender address.',
+        { state: 'failed', receipt_id: req.params.id, order_id: row.id },
+      );
     }
     return res.status(202).json({
       state: 'fulfilling',
       receipt_id: req.params.id,
       order_id: row.id,
       poll_url: `/v1/mpp/receipts/${req.params.id}`,
+    });
+  });
+
+  // ── Delivery stream (SSE, #969) ───────────────────────────────────────
+  // Agents hold this connection open and get the outcome as soon as it is
+  // known, instead of polling the receipt. Terminal bodies match the receipt
+  // endpoint's 200 and 502 responses.
+  router.get('/mpp/receipts/:id/stream', receiptLimiter, (req, res) => {
+    const receiptId = req.params.id;
+    const row = loadOrderByReceiptId(receiptId);
+    if (!row) {
+      return res.status(404).json({
+        error: 'receipt_not_found',
+        message: 'No receipt matches this id. It may have expired or never existed.',
+      });
+    }
+    return streamDelivery(req, res, {
+      orderId: row.id,
+      toEvent: (fresh) =>
+        fresh.status === 'delivered'
+          ? {
+              state: 'delivered',
+              receipt_id: receiptId,
+              order_id: fresh.id,
+              amount_usdc: fresh.amount_usdc,
+              card: extractCardFields(fresh),
+            }
+          : {
+              state: 'failed',
+              receipt_id: receiptId,
+              order_id: fresh.id,
+              message: 'Fulfillment failed. Funds are being refunded to the sender address.',
+            },
     });
   });
 
@@ -202,6 +257,10 @@ async function handleDeliveryForVerdict(req, res, verdict) {
   const syncWaitMs = parseInt(process.env.MPP_SYNC_WAIT_MS || '10000', 10);
   const result = await waitForDelivery({ orderId: verdict.orderId, timeoutMs: syncWaitMs });
 
+  // Issue a scoped, short-lived credential so the agent can make
+  // subsequent card requests without re-running the challenge flow.
+  const credential = issueCredentialForVerdict(verdict);
+
   if (result.state === 'delivered') {
     res.set('Payment-Receipt', buildPaymentReceiptHeader(result.order));
     return res.status(200).json({
@@ -212,15 +271,17 @@ async function handleDeliveryForVerdict(req, res, verdict) {
       card: extractCardFields(result.order),
       challenge_id: verdict.challengeId,
       tx_hash: verdict.txHash,
+      ...credential,
     });
   }
   if (result.state === 'failed') {
-    return res.status(502).json({
-      state: 'failed',
-      receipt_id: verdict.receiptId,
-      order_id: verdict.orderId,
-      message: 'Fulfillment failed. Funds are being refunded to the sender address.',
-    });
+    return sendProblem(
+      res,
+      502,
+      'fulfillment_failed',
+      'Fulfillment failed. Funds are being refunded to the sender address.',
+      { state: 'failed', receipt_id: verdict.receiptId, order_id: verdict.orderId },
+    );
   }
   // timeout — hand off to the receipt polling endpoint.
   const location = `/v1/mpp/receipts/${verdict.receiptId}`;
@@ -230,7 +291,26 @@ async function handleDeliveryForVerdict(req, res, verdict) {
     receipt_id: verdict.receiptId,
     order_id: verdict.orderId,
     poll_url: location,
+    ...credential,
   });
+}
+
+/**
+ * Sign a credential for a verified agent. Failures are non-fatal: the
+ * delivery payload is still returned, just without a credential.
+ * @param {any} verdict
+ * @returns {{ credential?: string, expires_in?: number }}
+ */
+function issueCredentialForVerdict(verdict) {
+  try {
+    const agentId = verdict.agentId ?? verdict.challengeId ?? verdict.orderId;
+    const scope = verdict.scope ?? { amount_usdc: verdict.amountUsdc ?? null };
+    const token = signCredential({ agentId, scope });
+    return { credential: token, expires_in: 3600 };
+  } catch (err) {
+    bizEvent('mpp.credential_issue_failed', { error: err?.message });
+    return {};
+  }
 }
 
 function extractCardFields(row) {

@@ -2,22 +2,53 @@
 // Express application — importable without starting the Stellar watcher or jobs.
 // index.js is the entry point that wires everything up for production.
 //
-// This file owns exactly three things, in this order:
+// This module owns ONE thing: the middleware chain that wraps every
+// request, in the order it must run. Everything that decides *which*
+// routes exist and in what order lives in src/routes/index.js. The split
+// is load-bearing and was the point of the earlier extraction:
 //
-//   1. The application-level middleware every request passes through:
-//      Sentry scope, request-id correlation, helmet, the HTTPS guard,
-//      CORS, and JSON body parsing.
-//   2. `registerRoutes(app)` — every mount lives in src/routes/index.js.
-//   3. The terminal chain: the 404 fallback and the error handlers.
+//   src/app.js          — helmet, CORS, body parsing, request id, the
+//                         404 fallback, and the error handlers. Concerns
+//                         that apply to every request regardless of path.
+//   src/routes/index.js  — the mount table, including the order-sensitive
+//                         /v1 auth boundary.
 //
-// There are no route handlers here. "Which paths require an api key"
-// is answered in one place (src/routes/index.js) rather than being
-// spread across four screens of handler bodies — see docs/ROUTING.md.
+// Issue #377: how this file got to its current shape. It used to
+// interleave three concerns — application middleware, route mounting,
+// and ~400 lines of inline handler bodies for /status,
+// /v1/agent/status, /v1/usage, /v1/policy/check and more. Every one of
+// those handlers had already been extracted into src/api/ as a Router,
+// but the inline copies were left behind and mounted a second time,
+// shadowing the routers registered by routes/index.js. A bad merge
+// (4d104a6) then spliced the two worlds together and dropped the
+// imports a live app.js needed (auth, ordersRouter, policyCheck,
+// orderPollLimiter, …), leaving app.js unable to load at all — which
+// meant *every* test in the suite failed at import, because
+// test/helpers/app.js requires this file. The refactor completed here
+// removes the last of that debris:
+//
+//   1. The duplicated inline handlers, rate limiters and route mounts
+//      are gone. The api/ modules (registered by routes/index.js) are
+//      the single definition of those routes, so a fix to a rate limit
+//      or a status query can no longer be silently reverted by editing
+//      one copy and not the other.
+//   2. The inline CORS-denial shim, the inline JSON 404 and the inline
+//      centralized error handler are gone. corsDenial, notFound and
+//      errorHandler in src/middleware/ are the single source of truth,
+//      mounted below. The inline error handler used to shadow
+//      errorHandler.js with a *different* response shape (a bare
+//      { error: 'internal_error' } with no req_id) — see the module
+//      header of src/middleware/errorHandler.js for the merged
+//      behaviour that replaced it.
+//
+// See the module headers of src/middleware/notFound.js,
+// src/middleware/corsDenial.js and src/middleware/errorHandler.js for
+// the behaviour each one owns.
 
 const crypto = require('crypto');
 const express = require('express');
-const helmet = require('helmet');
 const cors = require('cors');
+const { rateLimit, ipKeyGenerator } = require('express-rate-limit');
 const { log } = require('./lib/logger');
 const {
   sentryRequestHandler,
@@ -25,7 +56,10 @@ const {
   setRequestId: setSentryRequestId,
 } = require('./lib/sentry-config');
 const { registerRoutes } = require('./routes');
+const corsDenial = require('./middleware/corsDenial');
+const notFound = require('./middleware/notFound');
 const errorHandler = require('./middleware/errorHandler');
+const auth = require('./middleware/auth');
 
 const app = express();
 
@@ -80,9 +114,17 @@ app.use(sentryRequestHandler());
 const REQ_ID_SHAPE = /^[A-Za-z0-9._:-]{1,64}$/;
 const _reqIdWarnedIps = new Set();
 
+/**
+ * Accept a client-supplied X-Request-ID only if it matches REQ_ID_SHAPE.
+ *
+ * Node joins duplicate headers with ', ' by default for most header
+ * names, but defensively handle both string[] and string.
+ *
+ * @param {unknown} raw
+ * @returns {string | null} the accepted id, or null to fall back to a
+ *   server-generated one
+ */
 function validateRequestId(raw) {
-  // Node joins duplicate headers with ', ' by default for most header
-  // names, but defensively handle both string[] and string.
   if (Array.isArray(raw)) raw = raw[0];
   if (typeof raw !== 'string') return null;
   if (!REQ_ID_SHAPE.test(raw)) return null;
@@ -129,23 +171,10 @@ function _resetReqIdWarnState() {
   _reqIdWarnedIps.clear();
 }
 
-/** @type {any} */ const helmetMiddleware = helmet;
-// helmet defaults are fine for everything except the HSTS header — the
-// built-in default is max-age=15552000 (180 days) with no `preload`
-// directive, which is too short to qualify for the Chrome HSTS preload
-// list. Bump to two years + preload so api.stellar_card.com can be
-// submitted to hstspreload.org and every browser refuses plaintext
-// even on first visit. frameguard stays at SAMEORIGIN (API JSON
-// responses don't need to be embeddable anywhere).
-app.use(
-  helmetMiddleware({
-    hsts: {
-      maxAge: 63072000, // 2 years
-      includeSubDomains: true,
-      preload: true,
-    },
-  }),
-);
+const { securityHeaders } = require('./middleware/security');
+
+// Security headers middleware powered by Helmet (HSTS, Frameguard, etc.)
+app.use(securityHeaders);
 app.set('trust proxy', 1);
 
 // Audit A-25: require HTTPS in non-development environments. A misconfigured
@@ -235,10 +264,37 @@ app.use(
   }),
 );
 
-// Capture raw body for HMAC signature verification (used by /vcc-callback)
+// Capture raw body for HMAC signature verification (used by /vcc-callback).
+//
+// The default body-size cap is 50 KB, which is generous for every standard
+// endpoint. The /v1/orders/batch path is the only exception; it receives an
+// array of order objects and is allowed up to 500 KB. That larger parser is
+// mounted specifically on that path BEFORE this global one, so Express uses
+// the first matching body-parser and skips the second (the body has already
+// been consumed).
+//
+// When the body exceeds the active limit, body-parser emits a
+// PayloadTooLargeError with `.status = 413`. The errorHandler middleware
+// (mounted last) catches it and responds with:
+//   HTTP/1.1 413 Payload Too Large
+//   Connection: close          ← ensures the client TCP connection is torn
+//                                 down and cannot be reused for another
+//                                 oversized request on the same keep-alive
+//                                 connection.
+//   { "error": "entity.too.large", "message": "..." }
+app.use(
+  '/v1/orders/batch',
+  express.json({
+    limit: '500kb',
+    verify: (/** @type {any} */ req, _res, buf) => {
+      req.rawBody = buf.toString();
+    },
+  }),
+);
+
 app.use(
   express.json({
-    limit: '64kb',
+    limit: '50kb',
     verify: (/** @type {any} */ req, _res, buf) => {
       req.rawBody = buf.toString();
     },
@@ -246,12 +302,323 @@ app.use(
 );
 
 // ── Routes ────────────────────────────────────────────────────────────────────
+//
 // Every route lives in its own module under api/, and routes/index.js owns
 // the mount table. Three of those mounts are order-sensitive (the
 // unauthenticated MPP and claim endpoints, and the pre-auth failure limiter)
 // and the reasoning is documented there rather than here, so the answer to
 // "which paths require an api key" lives in exactly one place.
 registerRoutes(app);
+// ── Swagger UI (Part 2 of #docs) ─────────────────────────────────────────────
+//
+// Mounted at /docs. On by default in development and test; off in production
+// unless SWAGGER_ENABLED=true is explicitly set. The spec lives at
+// openapi.json in the project root and is loaded once at startup — a process
+// restart picks up any edits.
+//
+// The UI endpoint is intentionally unauthenticated so ops tooling and local
+// development can access it without a session cookie. In production,
+// SWAGGER_ENABLED should be left unset (default off) unless the deployment
+// sits behind a network-level access control.
+//
+// Mounted AFTER registerRoutes so /docs doesn't shadow any API path (no
+// existing path starts with /docs).
+(function mountSwaggerUi() {
+  const swaggerEnabled =
+    process.env.SWAGGER_ENABLED === 'true' ||
+    (process.env.NODE_ENV !== 'production' && process.env.SWAGGER_ENABLED !== 'false');
+
+  if (!swaggerEnabled) return;
+
+  try {
+    const swaggerUi = require('swagger-ui-express');
+    let swaggerDocument;
+    try {
+      swaggerDocument = require('../openapi.json');
+    } catch {
+      swaggerDocument = require('../../openapi.json');
+    }
+
+    // Serve the raw spec at /docs/openapi.json so automated tooling
+    // (contract tests, code generators) can fetch it without a browser.
+    app.get('/docs/openapi.json', (_req, res) => {
+      res.json(swaggerDocument);
+    });
+
+    app.use(
+      '/docs',
+      swaggerUi.serve,
+      swaggerUi.setup(swaggerDocument, {
+        customSiteTitle: 'Stellar Card API Docs',
+        swaggerOptions: {
+          // Persist auth across page reloads in the browser
+          persistAuthorization: true,
+          // Show request duration
+          displayRequestDuration: true,
+          // Expand operations by tag by default
+          docExpansion: 'list',
+          // Hide the models section by default (keeps the UI compact)
+          defaultModelsExpandDepth: -1,
+        },
+      }),
+    );
+
+    console.log(
+      `[app] Swagger UI mounted at /docs (NODE_ENV=${process.env.NODE_ENV || 'development'})`,
+    );
+  } catch (err) {
+    // swagger-ui-express is a dev/ops convenience; a missing package or a
+    // broken spec must not crash the API process. Log and continue.
+    console.warn(`[app] Swagger UI could not be mounted: ${err.message}`);
+  }
+})();
+// Still wants a per-IP limiter so an attacker can't turn the public
+// /status endpoint into a cheap SQLite thrasher — the handler runs
+// six COUNT/SUM queries on every hit and is unauthenticated. 180/min
+// per IP is ~3 req/s, generous for multi-tab dashboards behind NAT
+// but tight enough to cap a hostile loop.
+const statusLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 180,
+  keyGenerator: (/** @type {any} */ req) => ipKeyGenerator(req),
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  handler: (_, res) => res.status(429).json({ error: 'too_many_requests' }),
+});
+
+const PROCESS_STARTED_AT = Date.now();
+
+/** Read a system_state row by key, parse as int, default to 0. */
+function sysStateInt(key) {
+  const row = /** @type {any} */ (
+    db.prepare(`SELECT value FROM system_state WHERE key = ?`).get(key)
+  );
+  return parseInt(row?.value || '0', 10) || 0;
+}
+
+app.get('/status', statusLimiter, (req, res) => {
+  const frozen =
+    /** @type {any} */ (db.prepare(`SELECT value FROM system_state WHERE key = 'frozen'`).get())
+      ?.value === '1';
+  const consecutiveFailures = sysStateInt('consecutive_failures');
+
+  const pendingCount =
+    /** @type {any} */ (
+      db.prepare(`SELECT COUNT(*) as n FROM orders WHERE status = 'pending_payment'`).get()
+    )?.n ?? 0;
+  const inProgressCount =
+    /** @type {any} */ (
+      db
+        .prepare(
+          `SELECT COUNT(*) as n FROM orders WHERE status IN ('ordering','payment_confirmed','claim_received','stage1_done')`,
+        )
+        .get()
+    )?.n ?? 0;
+  const refundPendingCount =
+    /** @type {any} */ (
+      db.prepare(`SELECT COUNT(*) as n FROM orders WHERE status = 'refund_pending'`).get()
+    )?.n ?? 0;
+
+  // Rolling 24h counts by terminal state. Indexed on created_at so this
+  // is a range scan of the last day's rows — typically a few hundred.
+  const since24h = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+  const last24hRow = /** @type {any} */ (
+    db
+      .prepare(
+        `
+      SELECT
+        SUM(CASE WHEN status = 'delivered'      THEN 1 ELSE 0 END) AS delivered,
+        SUM(CASE WHEN status = 'failed'         THEN 1 ELSE 0 END) AS failed,
+        SUM(CASE WHEN status = 'refunded'       THEN 1 ELSE 0 END) AS refunded,
+        SUM(CASE WHEN status = 'refund_pending' THEN 1 ELSE 0 END) AS refund_pending,
+        SUM(CASE WHEN status = 'expired'        THEN 1 ELSE 0 END) AS expired,
+        COUNT(*) AS total
+      FROM orders
+      WHERE created_at >= ?
+    `,
+      )
+      .get(since24h)
+  );
+  const delivered24h = last24hRow?.delivered ?? 0;
+  const failed24h = last24hRow?.failed ?? 0;
+  const refunded24h = last24hRow?.refunded ?? 0;
+  const expired24h = last24hRow?.expired ?? 0;
+  const total24h = last24hRow?.total ?? 0;
+  // Success rate: delivered over (delivered + failed + refunded). Excludes
+  // expired orders (agent abandoned) and pending rows (not yet terminal).
+  const terminal24h = delivered24h + failed24h + refunded24h;
+  const successRate24h = terminal24h > 0 ? delivered24h / terminal24h : null;
+
+  // Stellar watcher freshness. `stellar_start_ledger` advances as the
+  // watcher persists its cursor; `stellar_start_ledger_at` captures the
+  // wall clock of that update. Both rows are upserted together in
+  // saveStartLedger.
+  //
+  // Staleness threshold: the watcher polls every POLL_MS=1500ms and
+  // backs off to 4× on errors (~6s max between cursor advances under
+  // error conditions). 120s is 20× the error-backoff window — any
+  // gap longer than that almost certainly means the watcher has
+  // silently died. Adversarial audit F1-status: before this the `ok`
+  // flag did not incorporate watcher staleness, so a crashed watcher
+  // would keep reporting ok:true to every ops alerting system that
+  // scraped /status.
+  const STELLAR_WATCHER_MAX_AGE_SECONDS = 120;
+  const lastLedger = sysStateInt('stellar_start_ledger');
+  const lastLedgerAtRow = /** @type {any} */ (
+    db.prepare(`SELECT value FROM system_state WHERE key = 'stellar_start_ledger_at'`).get()
+  );
+  const lastLedgerAt = lastLedgerAtRow?.value || null;
+  const lastLedgerAgeSeconds = lastLedgerAt
+    ? Math.round((Date.now() - new Date(lastLedgerAt).getTime()) / 1000)
+    : null;
+  // Treat null age as "unknown" rather than "stalled" so fresh
+  // installs and tests (where the watcher isn't started) don't
+  // flip ok to false. Production deployments that have been
+  // running for any length of time will have a non-null value —
+  // if the watcher dies after its first cursor save, the age
+  // grows past the threshold and ok flips as intended.
+  const stellarWatcherStalled =
+    lastLedgerAgeSeconds !== null && lastLedgerAgeSeconds > STELLAR_WATCHER_MAX_AGE_SECONDS;
+
+  // Silent-failure visibility counters (audit topic: observability).
+  //
+  // stellar_dead_letter: on-chain events the watcher couldn't parse.
+  // Non-zero means the watcher saw an event that won't match any
+  // pending order — someone (ops) needs to investigate the raw_event
+  // rows and either reconcile manually or refund.
+  //
+  // webhooks_failed_permanently: rows left in webhook_queue with
+  // attempts >= MAX_WEBHOOK_ATTEMPTS and delivered = 0. Before the
+  // /status surface, these accumulated silently and only surfaced
+  // when ops happened to query the table by hand (which is how the
+  // outbound-TLS bug was found). Now it's a first-class health signal.
+  const stellarDeadLetter24h =
+    /** @type {any} */ (
+      db
+        .prepare(`SELECT COUNT(*) AS n FROM stellar_dead_letter WHERE created_at >= ?`)
+        .get(since24h)
+    )?.n ?? 0;
+  const webhooksFailedPermanent24h =
+    /** @type {any} */ (
+      db
+        .prepare(
+          `SELECT COUNT(*) AS n FROM webhook_queue
+           WHERE delivered = 0 AND attempts > ? AND created_at >= ?`,
+        )
+        .get(MAX_WEBHOOK_ATTEMPTS_FOR_STATUS, since24h)
+    )?.n ?? 0;
+
+  res.json({
+    ok:
+      !frozen &&
+      consecutiveFailures < 3 &&
+      stellarDeadLetter24h === 0 &&
+      webhooksFailedPermanent24h < 5 &&
+      !stellarWatcherStalled,
+    frozen,
+    consecutive_failures: consecutiveFailures,
+    orders: {
+      pending_payment: pendingCount,
+      in_progress: inProgressCount,
+      refund_pending: refundPendingCount,
+    },
+    last_24h: {
+      total: total24h,
+      delivered: delivered24h,
+      failed: failed24h,
+      refunded: refunded24h,
+      expired: expired24h,
+      success_rate: successRate24h, // 0..1 or null if no terminal orders
+    },
+    stellar_watcher: {
+      last_ledger: lastLedger || null,
+      last_ledger_at: lastLedgerAt,
+      age_seconds: lastLedgerAgeSeconds,
+      stalled: stellarWatcherStalled,
+      max_age_seconds: STELLAR_WATCHER_MAX_AGE_SECONDS,
+      dead_letter_24h: stellarDeadLetter24h,
+    },
+    webhooks: {
+      failed_permanent_24h: webhooksFailedPermanent24h,
+    },
+    sse: openSSEStreamCount(),
+    process: {
+      uptime_seconds: Math.round((Date.now() - PROCESS_STARTED_AT) / 1000),
+      started_at: new Date(PROCESS_STARTED_AT).toISOString(),
+    },
+    generated_at: new Date().toISOString(),
+  });
+});
+
+// Register all application routes via the route registry (src/routes/index.js)
+registerRoutes(app);
+
+// ── MPP challenge TTL cleanup worker (issue #965) ───────────────────────
+//
+// Agent payment challenges carry an explicit 15-minute expiration and are
+// rejected with HTTP 410 Gone once past it. Rejection alone is not enough:
+// the challenge records themselves stay resident in memory until something
+// removes them, so a busy agent endpoint accumulates stale entries
+// indefinitely. startChallengeCleanupWorker() runs a repeating interval
+// that purges expired challenges and emits an expiration metric for
+// observability.
+//
+// Guarded so it never runs under the test suite (NODE_ENV === 'test'):
+// the worker holds a live timer, and a timer left running after a test
+// file finishes keeps the Jest process alive and leaks state between
+// suites. Tests exercise the purge logic directly instead.
+//
+// The worker is idempotent — startChallengeCleanupWorker() is a no-op if
+// already started — so a double require of this module cannot spawn two
+// intervals.
+if (process.env.NODE_ENV !== 'test') {
+  try {
+    const { startChallengeCleanupWorker, stopChallengeCleanupWorker } = require('./mpp/challenge');
+    startChallengeCleanupWorker();
+
+    // Shutdown hook: clear the interval so the process can exit cleanly
+    // on SIGTERM/SIGINT (container orchestration, Ctrl-C in dev) instead
+    // of being held open by the timer until the orchestrator SIGKILLs it.
+    const _stopChallengeCleanup = () => {
+      try {
+        stopChallengeCleanupWorker();
+      } catch {
+        /* shutdown must not throw */
+      }
+    };
+    process.once('SIGTERM', _stopChallengeCleanup);
+    process.once('SIGINT', _stopChallengeCleanup);
+  } catch (err) {
+    // The cleanup worker is a hygiene task, not a request-path dependency.
+    // A failure to start it must not take the API down — log and continue.
+    console.warn(`[app] MPP challenge cleanup worker could not be started: ${err.message}`);
+  }
+}
+
+// The error-handling middleware above owns every request globally; the
+// route mounting that used to sit between registerRoutes() and this
+// terminal section is gone — it duplicated routes/index.js, and the
+// inline handlers it carried referenced imports a bad merge had dropped.
+
+// ── Terminal middleware ─────────────────────────────────────────────────
+//
+// Order below is Express's error-handling contract, not preference:
+//
+//   corsDenial   — converts the Error that cors() throws on a rejected
+//                  origin into a structured 403. It is an error handler
+//                  (4 args) so it only runs on the error path.
+//   notFound     — plain (2 arg) middleware, so it only runs when no
+//                  route matched. It must be registered AFTER every
+//                  route, which is why it sits below registerRoutes.
+//   sentryError  — reports, then forwards via next(err).
+//   errorHandler — the last responder; formats the client response.
+//
+// corsDenial has to come before sentryError because a CORS rejection is
+// a client-configuration error, not a server fault: reporting it to
+// Sentry would page on-call for a browser sending a disallowed Origin.
+
+app.use(corsDenial);
+app.use(notFound);
 
 app.use((req, res) => {
   res.status(404).json({

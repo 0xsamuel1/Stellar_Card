@@ -14,16 +14,31 @@
 //      ordering) and runs the three vcc-client steps, persisting a checkpoint
 //      after each one so the reconciler in jobs.js can recover from a mid-
 //      flight crash without double-paying.
+//
+// Unit coverage lives in test/unit/payment-handler.test.js (helpers and the
+// corrupt-amount / non-Error-throw edge cases); the happy path and
+// concurrency races are covered by the e2e-stellar_card-vcc integration test.
 
 const { v4: uuidv4 } = require('uuid');
 const db = require('./db');
-const { getInvoice, notifyPaid } = require('./vcc-client');
+// Module object, not destructured, for the same reason as xlmSender below:
+// destructuring captures the reference at load time, so a test cannot
+// substitute a getInvoice that throws and reach the outer catch — which
+// is the branch that decides whether an order gets marked failed and
+// refunded, and therefore the one most worth a direct test. vcc-client is
+// also the only collaborator here that talks to the network, so a stub
+// here is also what keeps the unit suite off Horizon.
+const vccClient = require('./vcc-client');
 // Import as module object so tests can monkey-patch xlmSender.payCtxOrder
 // at runtime. Destructuring captures the reference at load time and
 // prevents tests from exercising the ambiguous-outcome branch without
 // a full patchCache refactor. Same pattern applied in jobs.js.
 const xlmSender = require('./payments/xlm-sender');
-const { refundOrQuarantine } = require('./fulfillment');
+// Module object for the same reason: refundOrQuarantine is what proves the
+// outer catch actually scheduled a refund, and a destructured binding
+// would make that unobservable from a unit test — the stub would be
+// installed on an object the handler never reads.
+const fulfillment = require('./fulfillment');
 // Deferred logger reference so tests can monkey-patch `logger.event`
 // at runtime without having to patchCache before module load. Same
 // pattern used by src/middleware/requireCardReveal.js after the
@@ -31,6 +46,51 @@ const { refundOrQuarantine } = require('./fulfillment');
 // object (`logger.event(...)`) rather than a destructured local.
 const logger = require('./lib/logger');
 const { publicMessage } = require('./lib/sanitize-error');
+
+// Test hooks (Part 4) — dependency injection for unit tests.
+//
+// getInvoice / notifyPaid / refundOrQuarantine used to be destructured
+// at module load, which captured the function references and made them
+// invisible to require.cache stubbing (the test file documents this
+// limitation on its F2 regression guard). xlmSender.payCtxOrder never
+// had this problem because it is invoked through the module object.
+// These setters follow the src/mpp/verify.js::_setRpcServer precedent:
+// unit tests inject stubs, exercise handlePayment in isolation (no fake
+// VCC HTTP server needed), and restore production implementations via
+// _resetTestHooks. Production call sites below always go through the
+// `let` bindings, never the module objects directly.
+// Defaults are lazy wrappers, not captured references, so a module-level
+// stub installed after load (vccClient.getInvoice = ..., fulfillment.refundOrQuarantine = ...)
+// is still honoured at call time.
+let _getInvoice = (...args) => vccClient.getInvoice(...args);
+let _notifyPaid = (...args) => vccClient.notifyPaid(...args);
+let _refundOrQuarantine = (...args) => fulfillment.refundOrQuarantine(...args);
+
+/**
+ * Inject stub vcc-client functions for tests. Omitted keys keep their
+ * current binding. Not for production use.
+ * @param {{getInvoice?: Function, notifyPaid?: Function}} [stubs]
+ */
+function _setVccClient(stubs = {}) {
+  if (stubs.getInvoice !== undefined) _getInvoice = stubs.getInvoice;
+  if (stubs.notifyPaid !== undefined) _notifyPaid = stubs.notifyPaid;
+}
+
+/**
+ * Inject a stub fulfillment.refundOrQuarantine for tests. Omitted keys
+ * keep their current binding. Not for production use.
+ * @param {{refundOrQuarantine?: Function}} [stubs]
+ */
+function _setFulfillment(stubs = {}) {
+  if (stubs.refundOrQuarantine !== undefined) _refundOrQuarantine = stubs.refundOrQuarantine;
+}
+
+/** Restore the production vcc-client / fulfillment implementations. */
+function _resetTestHooks() {
+  _getInvoice = (...args) => vccClient.getInvoice(...args);
+  _notifyPaid = (...args) => vccClient.notifyPaid(...args);
+  _refundOrQuarantine = (...args) => fulfillment.refundOrQuarantine(...args);
+}
 
 /**
  * Compare two decimal-string amounts without losing precision.
@@ -157,6 +217,41 @@ function recordUnmatchedPayment(row) {
   }
 }
 
+/**
+ * #978: an on-chain payment below the quoted total. The order is parked in
+ * 'partially_paid' with the amount received and the balance still owed, both
+ * in the units of the asset the agent paid with. Nothing is fulfilled and
+ * nothing is refunded here: the balance is ledger state for ops (or a future
+ * top-up flow) to act on.
+ * @param {{txid: string, senderAddress: string|null, paymentAsset: string, amountUsdc: string|null, amountXlm: string|null, orderId: string, requiredAmount: string}} evt
+ */
+function markPartiallyPaid(evt) {
+  const paid = (evt.paymentAsset === 'usdc_soroban' ? evt.amountUsdc : evt.amountXlm) ?? '0';
+  const balanceDue = stroopsToDecimal(toStroops(evt.requiredAmount) - toStroops(paid));
+  const now = new Date().toISOString();
+  const res = db
+    .prepare(
+      `UPDATE orders
+       SET status = 'partially_paid', payment_asset = ?, stellar_txid = ?,
+           sender_address = ?, amount_paid = ?, balance_due = ?, updated_at = ?
+       WHERE id = ? AND status = 'pending_payment'`,
+    )
+    .run(evt.paymentAsset, evt.txid, evt.senderAddress, paid, balanceDue, now, evt.orderId);
+  if (res.changes === 0) {
+    // Lost the race to another event for this order; treat as a duplicate.
+    recordUnmatchedPayment({ ...evt, reason: 'duplicate_payment' });
+    return;
+  }
+  logger.event('payment.partially_paid', {
+    order_id: evt.orderId,
+    txid: evt.txid,
+    payment_asset: evt.paymentAsset,
+    required: evt.requiredAmount,
+    paid,
+    balance_due: balanceDue,
+  });
+}
+
 async function handlePayment({
   txid,
   paymentAsset,
@@ -247,14 +342,14 @@ async function handlePayment({
     }
     const cmp = compareDecimal(amountUsdc, expected);
     if (cmp < 0) {
-      recordUnmatchedPayment({
+      markPartiallyPaid({
         txid,
         senderAddress,
         paymentAsset,
         amountUsdc,
         amountXlm,
         orderId,
-        reason: 'underpaid_usdc',
+        requiredAmount: expected,
       });
       return;
     }
@@ -291,14 +386,14 @@ async function handlePayment({
     }
     const cmp = compareDecimal(amountXlm, expected);
     if (cmp < 0) {
-      recordUnmatchedPayment({
+      markPartiallyPaid({
         txid,
         senderAddress,
         paymentAsset,
         amountUsdc,
         amountXlm,
         orderId,
-        reason: 'underpaid_xlm',
+        requiredAmount: expected,
       });
       return;
     }
@@ -369,7 +464,7 @@ async function handlePayment({
   }
 
   try {
-    const { vccJobId, paymentUrl, callbackNonce } = await getInvoice(
+    const { vccJobId, paymentUrl, callbackNonce } = await _getInvoice(
       orderId,
       order.amount_usdc,
       order.request_id,
@@ -397,17 +492,26 @@ async function handlePayment({
     } catch {
       /* non-critical */
     }
-    db.prepare(
-      `UPDATE orders SET vcc_job_id = ?, callback_nonce = ?, ctx_invoice_xlm = ?,
-       settlement_xlm_usd_rate = ?, updated_at = ? WHERE id = ?`,
-    ).run(
-      vccJobId,
-      callbackNonce,
-      ctxInvoiceXlm,
-      settlementRate,
-      new Date().toISOString(),
-      orderId,
-    );
+    // #979: take the pay lock before paying CTX. The reconciler in jobs.js
+    // retries payCtxOrder on orders whose updated_at has gone stale; if it
+    // got there first it would pay CTX a second time for this order. This
+    // write is a compare-and-set on the updated_at we wrote at claim time
+    // (`now`). If the reconciler re-claimed the row while we were waiting on
+    // vcc, the version no longer matches, so we back off and never pay.
+    const readyAt = new Date().toISOString();
+    const lock = db
+      .prepare(
+        `UPDATE orders SET vcc_job_id = ?, callback_nonce = ?, ctx_invoice_xlm = ?,
+         settlement_xlm_usd_rate = ?, updated_at = ?
+         WHERE id = ? AND status = 'ordering' AND xlm_sent_at IS NULL
+           AND ctx_stellar_txid IS NULL AND updated_at = ?`,
+      )
+      .run(vccJobId, callbackNonce, ctxInvoiceXlm, settlementRate, readyAt, orderId, now);
+    if (lock.changes === 0) {
+      console.error(`[payment] order ${orderId.slice(0, 8)} lost pay lock — not paying CTX`);
+      logger.event('fulfillment.lock_lost', { order_id: orderId, stage: 'handle_payment' });
+      return;
+    }
 
     // Branch Stellar payment on what the agent paid us:
     //   - XLM → forward as-is from treasury (single-op payment)
@@ -451,6 +555,7 @@ async function handlePayment({
                updated_at = ?
            WHERE id = ?`,
         ).run(publicMessage('ctx_payment_ambiguous'), txHash, new Date().toISOString(), orderId);
+        logger.event('order.failed', { order_id: orderId, error: 'ctx_payment_ambiguous' });
         logger.event('ctx.payment_ambiguous', {
           order_id: orderId,
           stellar_status: status,
@@ -475,7 +580,7 @@ async function handlePayment({
       `UPDATE orders SET xlm_sent_at = ?, ctx_stellar_txid = ?, updated_at = ? WHERE id = ?`,
     ).run(new Date().toISOString(), ctxTxHash || null, new Date().toISOString(), orderId);
 
-    await notifyPaid(vccJobId);
+    await _notifyPaid(vccJobId);
     db.prepare(`UPDATE orders SET vcc_notified_at = ?, updated_at = ? WHERE id = ?`).run(
       new Date().toISOString(),
       new Date().toISOString(),
@@ -503,7 +608,10 @@ async function handlePayment({
       new Date().toISOString(),
       orderId,
     );
-    refundOrQuarantine(orderId, safePublicMessage).catch((e) =>
+    logger.event('order.failed', { order_id: orderId, error: safePublicMessage });
+    // Schedule the refund exactly once. A second call here would queue a
+    // duplicate refund for the same order.
+    _refundOrQuarantine(orderId, safePublicMessage).catch((e) =>
       console.error(`[payment] refund error for ${orderId.slice(0, 8)}: ${safeErrorMessage(e)}`),
     );
   }
@@ -514,5 +622,8 @@ module.exports = {
   // Test-only exports for the 2026-04-15 audit hardening.
   _parseStrictPositiveStroops: parseStrictPositiveStroops,
   _safeErrorMessage: safeErrorMessage,
-  _stroopsToDecimal: stroopsToDecimal,
+  // Test-only dependency-injection hooks (Part 4). See _setVccClient.
+  _setVccClient,
+  _setFulfillment,
+  _resetTestHooks,
 };

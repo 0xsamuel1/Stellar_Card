@@ -14,7 +14,125 @@
 // plaintext; lib/secret-box.open() pass-through handles that case
 // transparently when reading.
 
-const { seal, open, hasKey } = require('./secret-box');
+const { seal, open, hasKey, openToBuffer, zeroize } = require('./secret-box');
+
+// Exact shape seal() produces: enc:<24-hex iv>:<32-hex tag>:<hex ct>.
+const SEALED_RE = /^enc:[0-9a-f]{24}:[0-9a-f]{32}:[0-9a-f]*$/i;
+
+// #963 — card expiration validation. Expiries are stored as MM/YY (the
+// shape VCC providers return); MM/YYYY is also accepted for tolerance.
+// A card is valid through the last day of its expiration month, so the
+// "expired" comparison is against the current UTC calendar month.
+const EXPIRY_RE = /^(\d{2})\s*\/\s*(\d{2}|\d{4})$/;
+const MAX_EXPIRY_YEARS_AHEAD = 10;
+
+/**
+ * Parse and validate a card expiration string (#963).
+ *
+ * Accepts `MM/YY` and `MM/YYYY` (whitespace around the slash tolerated).
+ * The month must be 01-12 and the year must fall within the current UTC
+ * year .. current UTC year + 10. Returns a structured result rather than
+ * throwing so callers can branch on `ok` without try/catch:
+ *
+ *   { ok: true, month, year, formatted: 'MM/YY' }
+ *   { ok: false, error: 'card-vault: ...' }
+ *
+ * @param {unknown} expiry
+ * @param {Date} [now] injectable clock for deterministic tests
+ * @returns {{ ok: true, month: number, year: number, formatted: string } | { ok: false, error: string }}
+ */
+function validateExpiry(expiry, now = new Date()) {
+  if (typeof expiry !== 'string') {
+    return { ok: false, error: 'card-vault: expiry must be a string in MM/YY format' };
+  }
+  const match = EXPIRY_RE.exec(expiry.trim());
+  if (!match) {
+    return { ok: false, error: 'card-vault: expiry must be in MM/YY format' };
+  }
+  const month = Number(match[1]);
+  if (!Number.isInteger(month) || month < 1 || month > 12) {
+    return { ok: false, error: 'card-vault: expiry month must be between 01 and 12' };
+  }
+  // Two-digit years are interpreted as 20YY (card expiries never predate
+  // 2000 in practice). Four-digit years are used as-is.
+  const rawYear = Number(match[2]);
+  const year = match[2].length === 2 ? 2000 + rawYear : rawYear;
+  const currentYear = now.getUTCFullYear();
+  if (year < currentYear) {
+    return { ok: false, error: `card-vault: expiry year must be ${currentYear} or later` };
+  }
+  if (year > currentYear + MAX_EXPIRY_YEARS_AHEAD) {
+    return {
+      ok: false,
+      error: `card-vault: expiry year must be at most ${currentYear + MAX_EXPIRY_YEARS_AHEAD}`,
+    };
+  }
+  const formatted = `${String(month).padStart(2, '0')}/${String(year % 100).padStart(2, '0')}`;
+  return { ok: true, month, year, formatted };
+}
+
+/**
+ * Parse a card expiration string into `{ month, year }` or `null` when
+ * the value is missing/invalid (#963). Thin wrapper over validateExpiry
+ * for callers that only need the numeric parts.
+ * @param {unknown} expiry
+ * @param {Date} [now]
+ * @returns {{ month: number, year: number } | null}
+ */
+function parseExpiry(expiry, now = new Date()) {
+  const result = validateExpiry(expiry, now);
+  return result.ok ? { month: result.month, year: result.year } : null;
+}
+
+/**
+ * True when the card's expiration month is strictly before the current
+ * UTC calendar month (#963). A card expiring this month is still valid.
+ * Invalid/missing expiries return `false` — validation is a separate
+ * concern (see validateExpiry) and callers should reject those first.
+ * @param {unknown} expiry
+ * @param {Date} [now]
+ * @returns {boolean}
+ */
+function isExpired(expiry, now = new Date()) {
+  const parsed = parseExpiry(expiry, now);
+  if (!parsed) return false;
+  const currentYear = now.getUTCFullYear();
+  const currentMonth = now.getUTCMonth() + 1;
+  if (parsed.year < currentYear) return true;
+  if (parsed.year > currentYear) return false;
+  return parsed.month < currentMonth;
+}
+
+/**
+ * Ensure a card has not expired before it is revealed or used for a new
+ * order (#963). When the card has passed its expiration month, the
+ * order's status is persisted as `EXPIRED` (best-effort — a DB failure
+ * must not mask the expiration error) and a clear, greppable error is
+ * thrown so reveal paths can surface it to the agent.
+ *
+ * @param {unknown} expiry
+ * @param {{ orderId?: string|number|null, db?: { query: Function }|null, now?: Date }} [opts]
+ * @returns {Promise<void>}
+ */
+async function ensureNotExpired(expiry, opts = {}) {
+  const now = opts.now ?? new Date();
+  if (!isExpired(expiry, now)) return;
+  const { orderId = null, db = null } = opts;
+  if (db && orderId !== null && orderId !== undefined) {
+    try {
+      await db.query('UPDATE orders SET status = $1 WHERE id = $2', ['EXPIRED', orderId]);
+    } catch (err) {
+      // Swallow: the expiration error below is the actionable signal.
+      // Persisting status is a side effect, not the primary contract.
+      const msg = err instanceof Error ? err.message : String(err);
+      console.error(`card-vault: failed to mark order ${orderId} EXPIRED: ${msg}`);
+    }
+  }
+  const err = new Error('card-vault: card has expired and cannot be revealed or used');
+  /** @type {any} */ (err).code = 'CARD_EXPIRED';
+  /** @type {any} */ (err).orderId = orderId;
+  throw err;
+}
 
 /**
  * Seal the three sensitive card fields. card_brand is not sensitive
@@ -50,12 +168,50 @@ function sealCard(card) {
       `card-vault: sealCard expected a plain object, got ${Array.isArray(card) ? 'array' : typeof card}`,
     );
   }
-  return {
+  const sealed = {
     number: sealField('number', card.number),
     cvv: sealField('cvv', card.cvv),
     expiry: sealField('expiry', card.expiry),
     brand: card.brand ?? null,
   };
+  assertCvvNotPlaintext(sealed.cvv);
+  return sealed;
+}
+
+/**
+ * #595 — raw CVV must never reach a database column. Whenever a vault
+ * key is configured (always, in production — secret-box refuses to seal
+ * without one there), the value returned for `cvv` MUST be real
+ * ciphertext. This is a defence-in-depth check against a future
+ * secret-box regression (e.g. an idempotency bug returning its input)
+ * silently persisting the raw CVV.
+ * @param {string | null} sealedCvv
+ */
+function assertCvvNotPlaintext(sealedCvv) {
+  if (sealedCvv === null) return;
+  if ((hasKey() || process.env.NODE_ENV === 'production') && !SEALED_RE.test(sealedCvv)) {
+    throw new Error('card-vault: refusing to persist CVV that is not sealed ciphertext');
+  }
+}
+
+/**
+ * PCI-style display mask for a card number (#595): every digit except
+ * the last four is hidden, in fixed 4-4-4-4 groups so the mask doesn't
+ * reveal the PAN length — e.g. "****-****-****-1234".
+ *
+ * Accepts spaces/dashes in the input. Anything that isn't a plausible
+ * PAN (fewer than 4 digits, non-digit characters, non-string) returns a
+ * fully masked value rather than echoing the input, so this is safe to
+ * call on untrusted data in logs and error messages.
+ * @param {unknown} pan
+ * @returns {string}
+ */
+function maskCardNumber(pan) {
+  const FULLY_MASKED = '****-****-****-****';
+  if (typeof pan !== 'string') return FULLY_MASKED;
+  const digits = pan.replace(/[\s-]/g, '');
+  if (!/^\d{4,19}$/.test(digits)) return FULLY_MASKED;
+  return `****-****-****-${digits.slice(-4)}`;
 }
 
 // Adversarial audit F2-card-vault (2026-04-15): per-field maximum
@@ -151,4 +307,60 @@ function safeOpen(fieldName, value) {
   }
 }
 
-module.exports = { sealCard, openCard, vaultEnabled: hasKey };
+/**
+ * Open a card row into Buffers, hand them to `fn`, and zeroize every
+ * buffer afterwards — even if `fn` throws (#595). Use this on paths that
+ * only need the secrets briefly (forwarding to a processor, computing a
+ * digest) so decrypted card data doesn't outlive the call in memory the
+ * way immutable JS strings from openCard() do.
+ *
+ * `fn` receives `{ number, cvv, expiry }` as Buffers (or null) plus the
+ * non-sensitive `brand`. Do not retain the buffers beyond `fn`.
+ *
+ * @template T
+ * @param {Record<string, any>} row
+ * @param {(card: { number: Buffer|null, cvv: Buffer|null, expiry: Buffer|null, brand: string|null }) => T} fn
+ * @returns {Promise<Awaited<T>>}
+ */
+async function withOpenedCard(row, fn) {
+  if (!row) throw new Error('card-vault: withOpenedCard called without a row');
+  /** @type {Buffer[]} */
+  const opened = [];
+  const openField = (/** @type {string} */ fieldName, /** @type {unknown} */ value) => {
+    if (!value) return null;
+    try {
+      const buf = openToBuffer(/** @type {string} */ (value));
+      opened.push(buf);
+      return buf;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const wrapped = new Error(`card-vault: failed to open ${fieldName}: ${msg}`);
+      /** @type {any} */ (wrapped).cause = err;
+      /** @type {any} */ (wrapped).field = fieldName;
+      throw wrapped;
+    }
+  };
+  try {
+    const card = {
+      number: openField('card_number', row.card_number ?? row.number ?? null),
+      cvv: openField('card_cvv', row.card_cvv ?? row.cvv ?? null),
+      expiry: openField('card_expiry', row.card_expiry ?? row.expiry ?? null),
+      brand: row.card_brand ?? row.brand ?? null,
+    };
+    return await fn(card);
+  } finally {
+    for (const buf of opened) zeroize(buf);
+  }
+}
+
+module.exports = {
+  sealCard,
+  openCard,
+  withOpenedCard,
+  maskCardNumber,
+  validateExpiry,
+  parseExpiry,
+  isExpired,
+  ensureNotExpired,
+  vaultEnabled: hasKey,
+};

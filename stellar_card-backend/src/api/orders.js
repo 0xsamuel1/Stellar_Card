@@ -15,8 +15,10 @@ const {
   jsonObject,
   boundedIntQuery,
   optionalIsoTimestamp,
+  orderIdParam,
 } = require('../lib/validate');
 const db = require('../db');
+const { decodeCursor, slicePage } = require('../lib/cursor-pagination');
 const { isFrozen } = require('../fulfillment');
 const { assertSafeUrl } = require('../lib/ssrf');
 const { checkPolicy, recordDecision } = require('../policy');
@@ -24,8 +26,8 @@ const { usdToXlm } = require('../payments/xlm-price');
 const { sendApprovalEmail, sendSpendAlertEmail } = require('../lib/email');
 const { event: bizEvent } = require('../lib/logger');
 const { insertPendingPaymentOrder } = require('../orders/core');
-const { asyncHandler } = require('../middleware/async-handler');
-const { AppError } = require('../lib/app-error');
+const { auditLog } = require('../lib/audit');
+const vccClient = require('../vcc/client');
 
 const router = Router();
 
@@ -163,6 +165,7 @@ const CreateOrderErrorCodes = {
 // typo'd the filter".
 const ORDER_STATUSES = [
   'pending_payment',
+  'partially_paid',
   'awaiting_approval',
   'payment_confirmed',
   'claim_received',
@@ -198,8 +201,12 @@ const ListOrdersQuery = z
     since_updated_at: optionalIsoTimestamp(
       'since_updated_at must be an ISO-8601 timestamp (e.g. 2026-04-16T00:00:00.000Z)',
     ),
-    limit: boundedIntQuery({ default: 20, min: 1, max: 200 }),
+    limit: boundedIntQuery({ default: 20, min: 1, max: 100 }),
     offset: boundedIntQuery({ default: 0, min: 0, max: Number.MAX_SAFE_INTEGER }),
+    starting_after: z
+      .string()
+      .optional()
+      .transform((v) => (v === '' ? undefined : v)),
   })
   .passthrough();
 
@@ -218,24 +225,76 @@ const validateListOrders = validate({
   errorCodes: ListOrdersErrorCodes,
 });
 
+/**
+ * Factory for creating order creation rate limiters.
+ *
+ * keyGenerator prefers the authenticated api key id so a single agent's
+ * budget follows them across IPs (NAT, proxies, IPv6 rotation); it only
+ * falls back to the request IP for the rare case this runs before auth
+ * middleware has attached req.apiKey. standardHeaders uses the draft-7
+ * RateLimit-* headers (not legacy X-RateLimit-*) to match the rest of
+ * this API's header conventions.
+ *
+ * @param {Partial<import('express-rate-limit').Options>} [overrideOptions]
+ */
+function createOrderCreateLimiter(overrideOptions = {}) {
+  return rateLimit({
+    windowMs: 60 * 60 * 1000,
+    limit: (req) => {
+      const rpm = req.apiKey?.rate_limit_rpm;
+      if (rpm && rpm > 0) return rpm * 60; // convert rpm → per-hour
+      // Env-overridable, so ops can tighten/loosen the ceiling without a
+      // redeploy. This used to be a hardcoded 60 here while the inline
+      // production limiter below used the env-aware version — i.e. the
+      // tested factory and the limiter actually mounted on POST / behaved
+      // differently, and only the inline one was real.
+      return defaultCreateLimitPerHour();
+    },
+    keyGenerator: (req) => req.apiKey?.id || /** @type {any} */ (ipKeyGenerator)(req),
+    standardHeaders: 'draft-7',
+    legacyHeaders: false,
+    handler: (req, res) =>
+      res.status(429).json({
+        error: 'rate_limit_exceeded',
+        message: "Too many orders created. Check your key's rate_limit_rpm setting.",
+      }),
+    ...overrideOptions,
+  });
+}
+// `:id` is the only path parameter on the two order read endpoints, and
+// both of them interpolate it straight into a `WHERE id = ?` bind. Length
+// is the only property worth asserting (see orderIdParam for why we can't
+// narrow further), so a 400 here is strictly better than binding an
+// attacker-sized string to prepare().
+//
+// `validate()` parses the whole target, so the field primitive has to be
+// wrapped in an object. `.passthrough()` matches every other schema here:
+// the middleware assigns its parse output back onto `req.params`, and a
+// stripping object would drop any sibling param a future sub-route adds.
+const validateOrderIdParam = validate({
+  params: z.object({ id: orderIdParam() }).passthrough(),
+});
+
 // Rate limit order creation per API key — default 60/hour, overridable per key via rate_limit_rpm.
 // req.apiKey is set by the auth middleware before this runs.
-const orderCreateLimiter = rateLimit({
-  windowMs: 60 * 60 * 1000,
-  limit: (req) => {
-    const rpm = req.apiKey?.rate_limit_rpm;
-    if (rpm && rpm > 0) return rpm * 60; // convert rpm → per-hour
-    return 60; // default 60/hour
-  },
-  keyGenerator: (req) => req.apiKey?.id || /** @type {any} */ (ipKeyGenerator)(req),
-  standardHeaders: 'draft-7',
-  legacyHeaders: false,
-  handler: (req, res) =>
-    res.status(429).json({
-      error: 'rate_limit_exceeded',
-      message: "Too many orders created. Check your key's rate_limit_rpm setting.",
-    }),
-});
+//
+// Part 5: the hourly default is env-overridable via
+// ORDER_CREATE_LIMIT_PER_HOUR so ops can tighten/loosen the ceiling
+// without a redeploy — and so tests can shrink it to single digits
+// instead of firing 61 requests to prove the 429 trip. Read live per
+// request (not captured at module load) so a config change applies
+// without a restart. Non-numeric / non-positive values fall back to
+// 60; a typo in an optional tuning variable must never disable the
+// limiter (fail closed) or clamp it to 1ms-style degenerate values.
+function defaultCreateLimitPerHour() {
+  const raw = parseInt(process.env.ORDER_CREATE_LIMIT_PER_HOUR || '60', 10);
+  return Number.isFinite(raw) && raw > 0 ? raw : 60;
+}
+// Built from the tested factory rather than a second, near-identical inline
+// rateLimit() call. The inline copy was the one mounted on POST /, which
+// meant the factory's own test coverage described a limiter that was not
+// the one serving traffic.
+const orderCreateLimiter = createOrderCreateLimiter();
 
 // Concurrent-stream tracking. Each open SSE connection on
 // /v1/orders/:id/stream or /dashboard/stream increments the relevant
@@ -553,7 +612,7 @@ router.post('/', orderCreateLimiter, validateCreateOrder, asyncHandler(async (re
 
     // Policy engine — its daily_limit query is now ALSO inside the txn,
     // so daily_limit can't be breached by concurrent POSTs either.
-    const policyResult = checkPolicy(req.apiKey.id, amount_usdc);
+    const policyResult = checkPolicy(req.apiKey.id, amount_usdc, { mcc: req.body.mcc });
     if (policyResult.decision === 'blocked') {
       return {
         kind: 'policy_blocked',
@@ -785,31 +844,44 @@ router.post('/', orderCreateLimiter, validateCreateOrder, asyncHandler(async (re
 // lexically against an ISO column, silently matching everything or
 // nothing.
 router.get('/', orderPollLimiter, validateListOrders, (req, res) => {
-  const { status, limit, offset, since_created_at, since_updated_at } = req.query;
-  let query = `SELECT id, status, amount_usdc, payment_asset, created_at, updated_at FROM orders WHERE api_key_id = ?`;
-  const params = [req.apiKey.id];
-  if (status) {
-    query += ` AND status = ?`;
-    params.push(status);
+  const { status, limit, offset, since_created_at, since_updated_at, starting_after } = req.query;
+
+  if (starting_after !== undefined) {
+    // Cursor path: keyset pagination — O(log N + limit) regardless of depth.
+    const anchor = decodeCursor(/** @type {string} */ (starting_after));
+    if (starting_after && !anchor) {
+      return res
+        .status(400)
+        .json({ error: 'invalid_cursor', message: 'starting_after is not a valid cursor' });
+    }
+    const rows = db.listOrdersCursor({
+      apiKeyId: req.apiKey.id,
+      status: /** @type {string | undefined} */ (status),
+      sinceCreatedAt: /** @type {string | undefined} */ (since_created_at),
+      sinceUpdatedAt: /** @type {string | undefined} */ (since_updated_at),
+      limit: /** @type {number} */ (limit) + 1,
+      startingAfter: anchor,
+    });
+    return res.json(slicePage(rows, /** @type {number} */ (limit)));
   }
-  if (since_created_at) {
-    query += ` AND created_at >= ?`;
-    params.push(since_created_at);
-  }
-  if (since_updated_at) {
-    query += ` AND updated_at >= ?`;
-    params.push(since_updated_at);
-  }
-  query += ` ORDER BY created_at DESC LIMIT ? OFFSET ?`;
-  params.push(limit);
-  params.push(offset);
-  res.json(db.prepare(query).all(...params));
+
+  // Legacy OFFSET path: preserved for backward compatibility with existing clients.
+  const orders = db.listOrders({
+    apiKeyId: req.apiKey.id,
+    status,
+    limit,
+    offset,
+    sinceCreatedAt: since_created_at,
+    sinceUpdatedAt: since_updated_at,
+  });
+  res.json(orders);
 });
 
 // Map internal pipeline statuses → stable agent-facing phase
 const PHASE = {
   awaiting_approval: 'awaiting_approval',
   pending_payment: 'awaiting_payment',
+  partially_paid: 'partially_paid',
   expired: 'expired',
   rejected: 'rejected',
   ordering: 'processing',
@@ -857,19 +929,30 @@ function buildOrderResponse(order) {
   }
 
   if (order.status === 'delivered') {
-    // F1: card_number/cvv/expiry are sealed at rest. openCard pass-throughs
-    // plaintext rows during the upgrade window so legacy orders still work.
-    const { openCard } = require('../lib/card-vault');
-    const { normalizeCardBrand } = require('../lib/normalize-card');
-    const card = openCard(order);
-    if (card) {
-      // Replace the raw upstream brand (e.g. "Visa® Reward Card, 6-Month
-      // Expiration [ITNL] eGift Card") with a stable agent-facing label
-      // before sending to the agent. The raw brand stays in the DB row
-      // for ops/audit but never reaches the agent transcript.
-      card.brand = normalizeCardBrand(card.brand);
+    // Terminated cards must never be revealed again — the card is dead
+    // at the issuer, so returning its PAN/CVV would only leak a secret
+    // that has no legitimate use. Surface the lifecycle status instead
+    // of the card payload.
+    const cardStatus = order.card_status || 'active';
+    response.card_status = cardStatus;
+    if (cardStatus === 'terminated') {
+      response.card = null;
+      response.note = 'This card has been terminated and its details are no longer available.';
+    } else {
+      // F1: card_number/cvv/expiry are sealed at rest. openCard pass-throughs
+      // plaintext rows during the upgrade window so legacy orders still work.
+      const { openCard } = require('../lib/card-vault');
+      const { normalizeCardBrand } = require('../lib/normalize-card');
+      const card = openCard(order);
+      if (card) {
+        // Replace the raw upstream brand (e.g. "Visa® Reward Card, 6-Month
+        // Expiration [ITNL] eGift Card") with a stable agent-facing label
+        // before sending to the agent. The raw brand stays in the DB row
+        // for ops/audit but never reaches the agent transcript.
+        card.brand = normalizeCardBrand(card.brand);
+      }
+      response.card = card;
     }
-    response.card = card;
   }
 
   if (order.status === 'expired') {
@@ -939,7 +1022,7 @@ const TERMINAL_STATUSES = new Set([
 // immediately. A tight loop could hit 1000+ opens/sec, hammering
 // SQLite and socket setup without breaching any counter. Using the
 // existing 600/min poll limiter caps that axis correctly.
-router.get('/:id/stream', orderPollLimiter, (req, res) => {
+router.get('/:id/stream', orderPollLimiter, validateOrderIdParam, (req, res) => {
   const orderId = req.params.id;
   const keyId = req.apiKey.id;
 
@@ -1129,7 +1212,7 @@ router.get('/:id/stream', orderPollLimiter, (req, res) => {
 });
 
 // GET /orders/:id — poll status, returns card details when delivered
-router.get('/:id', orderPollLimiter, (req, res) => {
+router.get('/:id', orderPollLimiter, validateOrderIdParam, (req, res) => {
   const order = /** @type {any} */ (
     db
       .prepare(`SELECT * FROM orders WHERE id = ? AND api_key_id = ?`)
@@ -1138,6 +1221,155 @@ router.get('/:id', orderPollLimiter, (req, res) => {
   if (!order) return res.status(404).json({ error: 'order_not_found' });
   res.json(buildOrderResponse(order));
 });
+
+// ── Virtual card lifecycle (freeze / terminate) ─────────────────────────────
+//
+// POST /cards/:id/freeze   — suspend a delivered card instantly
+// POST /cards/:id/terminate — permanently cancel a delivered card
+//
+// Both routes authenticate the caller (req.apiKey is set by the auth
+// middleware mounted ahead of this router), verify ownership by scoping
+// the SELECT to api_key_id, call the upstream VCC issuer, persist the
+// new status, and append an audit-trail entry. Terminated cards are
+// blocked from subsequent reveal calls (see buildOrderResponse, which
+// refuses to open the sealed card blob once status is 'terminated').
+
+// Card lifecycle statuses. Kept separate from ORDER_STATUSES because
+// these describe the *card* rather than the order pipeline, and an
+// order can be 'delivered' while its card is 'frozen' or 'terminated'.
+const CARD_STATUS = {
+  ACTIVE: 'active',
+  FROZEN: 'frozen',
+  TERMINATED: 'terminated',
+};
+
+// Statuses from which a freeze is legal. A frozen card can be re-frozen
+// (idempotent no-op at the issuer); a terminated card cannot be frozen.
+const FREEZABLE_STATUSES = new Set([CARD_STATUS.ACTIVE, CARD_STATUS.FROZEN]);
+// Only an active or frozen card can be terminated. Terminating an
+// already-terminated card is a no-op returning the current state.
+const TERMINABLE_STATUSES = new Set([CARD_STATUS.ACTIVE, CARD_STATUS.FROZEN]);
+
+// Resolve the caller's card row, or send the appropriate error and
+// return null. Ownership is enforced by the api_key_id predicate — a
+// card belonging to another key returns 404 (not 403) so an attacker
+// cannot probe for the existence of other keys' cards.
+function loadOwnedCard(req, res) {
+  const card = /** @type {any} */ (
+    db
+      .prepare(`SELECT * FROM orders WHERE id = ? AND api_key_id = ?`)
+      .get(req.params.id, req.apiKey.id)
+  );
+  if (!card) {
+    res.status(404).json({ error: 'card_not_found' });
+    return null;
+  }
+  if (card.status !== 'delivered') {
+    res.status(409).json({
+      error: 'card_not_delivered',
+      message: 'Only delivered cards can be frozen or terminated.',
+      status: card.status,
+    });
+    return null;
+  }
+  return card;
+}
+
+// Current card lifecycle status, defaulting to 'active' for legacy rows
+// that predate the card_status column.
+function currentCardStatus(card) {
+  return card.card_status || CARD_STATUS.ACTIVE;
+}
+
+// Shared handler body for freeze and terminate. `action` is either
+// 'freeze' or 'terminate'; the two flows differ only in which upstream
+// call is made, which statuses are legal, and the resulting status.
+async function handleCardLifecycle(req, res, action) {
+  const card = loadOwnedCard(req, res);
+  if (!card) return;
+
+  const fromStatus = currentCardStatus(card);
+  const isFreeze = action === 'freeze';
+  const allowed = isFreeze ? FREEZABLE_STATUSES : TERMINABLE_STATUSES;
+  const targetStatus = isFreeze ? CARD_STATUS.FROZEN : CARD_STATUS.TERMINATED;
+
+  // Idempotent short-circuit: terminating an already-terminated card
+  // returns the current state without a second upstream call.
+  if (!isFreeze && fromStatus === CARD_STATUS.TERMINATED) {
+    return res.json({
+      card_id: card.id,
+      card_status: CARD_STATUS.TERMINATED,
+      already_terminated: true,
+    });
+  }
+
+  if (!allowed.has(fromStatus)) {
+    return res.status(409).json({
+      error: 'invalid_card_state',
+      message: `Cannot ${action} a card in status '${fromStatus}'.`,
+      card_status: fromStatus,
+    });
+  }
+
+  // Call the upstream issuer. A failure here must NOT change the local
+  // status — the card is still whatever the issuer says it is.
+  try {
+    if (isFreeze) {
+      await vccClient.freezeCard(card.id);
+    } else {
+      await vccClient.terminateCard(card.id);
+    }
+  } catch (err) {
+    bizEvent('card.lifecycle.upstream_failed', {
+      api_key_id: req.apiKey.id,
+      card_id: card.id,
+      action,
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return res.status(502).json({
+      error: 'upstream_error',
+      message: `The card issuer could not ${action} this card. Please retry.`,
+    });
+  }
+
+  // Persist the new status and append the audit-trail entry atomically.
+  db.transaction(() => {
+    db.prepare(`UPDATE orders SET card_status = ?, updated_at = datetime('now') WHERE id = ?`).run(
+      targetStatus,
+      card.id,
+    );
+    auditLog({
+      api_key_id: req.apiKey.id,
+      action: `card.${action}`,
+      target_type: 'card',
+      target_id: card.id,
+      metadata: { from_status: fromStatus, to_status: targetStatus },
+      request_id: req.id || null,
+    });
+  })();
+
+  bizEvent('card.lifecycle', {
+    api_key_id: req.apiKey.id,
+    card_id: card.id,
+    action,
+    from_status: fromStatus,
+    to_status: targetStatus,
+  });
+
+  return res.json({
+    card_id: card.id,
+    card_status: targetStatus,
+    previous_status: fromStatus,
+  });
+}
+
+router.post('/:id/freeze', orderPollLimiter, validateOrderIdParam, (req, res) =>
+  handleCardLifecycle(req, res, 'freeze'),
+);
+
+router.post('/:id/terminate', orderPollLimiter, validateOrderIdParam, (req, res) =>
+  handleCardLifecycle(req, res, 'terminate'),
+);
 
 // Notify owner via Discord + email when an approval is needed
 async function notifyOwnerApprovalNeeded({
@@ -1286,14 +1518,6 @@ module.exports.releaseStreamSlot = releaseStreamSlot;
 // for "agent reads" means one noisy key can't steal its own poll budget
 // by spamming preview endpoints.
 module.exports.orderPollLimiter = orderPollLimiter;
-
-// Exported for api/openapi.js so the published schema is derived from the
-// same constants the validation enforces. A documented bound that the
-// server does not apply — or applies differently — is worse than no
-// documentation at all, because a client trusts it.
-module.exports.ORDER_STATUSES = ORDER_STATUSES;
-module.exports.AMOUNT_USDC_SHAPE = AMOUNT_USDC_SHAPE;
-module.exports.MIN_ORDER_USDC = MIN_ORDER_USDC;
-module.exports.MAX_ORDER_USDC = MAX_ORDER_USDC;
-module.exports.MAX_METADATA_JSON_BYTES = MAX_METADATA_JSON_BYTES;
-module.exports.MAX_WEBHOOK_URL_CHARS = MAX_WEBHOOK_URL_CHARS;
+module.exports.orderCreateLimiter = orderCreateLimiter;
+module.exports.createOrderCreateLimiter = createOrderCreateLimiter;
+module.exports.CARD_STATUS = CARD_STATUS;

@@ -42,3 +42,35 @@ export const ResponsiveCard: StoryObj = {
     },
   },
 };
+
+export const InteractiveTilt: StoryObj = {
+  render: () => (
+    <div style={{ width: '100%', maxWidth: '600px', position: 'relative', minHeight: '500px' }}>
+      <HeroCard />
+    </div>
+  ),
+  parameters: {
+    docs: {
+      description: {
+        story:
+          'Move the mouse over the card to see the 3D tilt (max 12deg) and sheen reflection. Tilt is disabled on touch screens and when prefers-reduced-motion is active.',
+      },
+    },
+  },
+};
+
+export const ReducedMotion: StoryObj = {
+  render: () => (
+    <div style={{ width: '100%', maxWidth: '600px', position: 'relative', minHeight: '500px' }}>
+      <HeroCard />
+    </div>
+  ),
+  parameters: {
+    docs: {
+      description: {
+        story:
+          'With prefers-reduced-motion: reduce the tilt loop is not installed; the card stays at its resting pose and sheen is static.',
+      },
+    },
+  },
+};

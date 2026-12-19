@@ -9,6 +9,7 @@
 const { Router } = require('express');
 const { z } = require('zod');
 const { rateLimit, ipKeyGenerator } = require('express-rate-limit');
+const { validate, patternString } = require('../lib/validate');
 const db = require('../db');
 const { AppError } = require('../lib/app-error');
 const { validate, patternString } = require('../lib/validate');
@@ -49,6 +50,26 @@ const claimLimiter = rateLimit({
   handler: rateLimitHandler('Too many claim attempts. Wait a minute and try again.'),
 });
 router.post('/agent/claim', claimLimiter, validateClaim, (req, res, next) => {
+
+// ── Request schema ──────────────────────────────────────────────────────────
+//
+// A single `code` field. The handler trims the value before hashing, and
+// the schema validates the trimmed form without rewriting the request, so
+// a code like " c402_abc " passes the schema and is trimmed at the
+// hashing site. Missing, non-string, or whitespace-only all collapse to
+// missing_code, exactly as the hand-written guard returned them.
+const ClaimBody = z
+  .object({
+    code: patternString(/^.+/, 'code is required', { trim: true }),
+  })
+  .passthrough();
+
+const validateClaimBody = validate({
+  body: ClaimBody,
+  errorCodes: { code: 'missing_code' },
+});
+
+router.post('/agent/claim', claimLimiter, validateClaimBody, (req, res) => {
   const { event: bizEvent } = require('../lib/logger');
   const secretBox = require('../lib/secret-box');
   const { hashClaimCode } = require('../lib/claim-hash');

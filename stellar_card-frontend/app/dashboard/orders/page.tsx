@@ -1,30 +1,85 @@
-// Orders — fleet-wide order history with filters, presets, and a
-// detail drawer that shows the full lifecycle for one order.
+// Orders — fleet-wide order history with filters, presets, column
+// sorting, copy-to-clipboard, retry for failed orders, and a detail
+// drawer that shows the full lifecycle for one order.
 
 'use client';
 
-import { useMemo, useState } from 'react';
+import { useCallback, useMemo, useState, Suspense } from 'react';
+import { useRouter, usePathname, useSearchParams } from 'next/navigation';
 import { useDashboard } from '../_lib/DashboardProvider';
 import { Card } from '../_ui/Card';
 import { Input } from '../_ui/Input';
-import { EmptyState } from '../_ui/EmptyState';
+import { Button } from '../_ui/Button';
+import { Modal } from '../_ui/Modal';
 import { Drawer } from '../_ui/Drawer';
 import { OrderStatusPill } from '../_ui/OrderStatusPill';
 import { FilterChip } from '../_ui/FilterChip';
 import { PageContainer } from '../_ui/PageContainer';
 import { PageHeader } from '../_ui/PageHeader';
+import { useToast } from '../_ui/Toast';
+import { EmptyState } from '../../components/EmptyState';
+import { CopyButton } from '../../components/CopyButton';
 import { formatUsd, parseTimestamp, timeAgo } from '../_lib/format';
 import { IN_FLIGHT_ORDER_STATUSES } from '../_lib/constants';
+import { retryOrderFulfillment } from '../_lib/api';
 import type { Order } from '../_lib/types';
+import {
+  isValidSortColumn,
+  isValidSortOrder,
+  nextSortState,
+  sortOrders,
+  type SortColumn,
+  type SortOrder,
+} from './sort';
 
 type Preset = 'all' | 'failed_today' | 'in_flight' | 'delivered_7d' | 'refunded';
 
-export default function OrdersPage() {
+const ROWS_PER_PAGE = 50;
+
+const SORT_LABELS: Record<SortColumn, string> = {
+  created_at: 'When',
+  amount_usdc: 'Amount',
+  status: 'Status',
+};
+
+function OrdersPageInner() {
   const { orders, agents } = useDashboard();
+  const router = useRouter();
+  const pathname = usePathname();
+  const searchParams = useSearchParams();
+  const { push } = useToast();
+
   const [query, setQuery] = useState('');
   const [preset, setPreset] = useState<Preset>('all');
   const [selected, setSelected] = useState<Order | null>(null);
   const [now] = useState(() => Date.now());
+  const [page, setPage] = useState(0);
+
+  const sortParam = searchParams.get('sort');
+  const orderParam = searchParams.get('order');
+  const sortColumn: SortColumn | null = isValidSortColumn(sortParam) ? sortParam : null;
+  const sortOrder: SortOrder | null = isValidSortOrder(orderParam) ? orderParam : null;
+
+  const applySort = useCallback(
+    (column: SortColumn) => {
+      const next = nextSortState(column, sortColumn, sortOrder);
+      const params = new URLSearchParams(searchParams.toString());
+      if (next.sort && next.order) {
+        params.set('sort', next.sort);
+        params.set('order', next.order);
+      } else {
+        params.delete('sort');
+        params.delete('order');
+      }
+      const qs = params.toString();
+      router.replace(qs ? `${pathname}?${qs}` : pathname, { scroll: false });
+    },
+    [sortColumn, sortOrder, searchParams, router, pathname],
+  );
+
+  // Reset to first page when filters change
+  const handlePresetChange = (p: Preset) => { setPreset(p); setPage(0); };
+  const handleQueryChange = (q: string) => { setQuery(q); setPage(0); };
 
   const filtered = useMemo(() => {
     const DAY = 86_400_000;
@@ -57,8 +112,11 @@ export default function OrdersPage() {
         );
       });
     }
-    return list;
-  }, [orders, query, preset, now]);
+    return sortOrders(list, sortColumn, sortOrder);
+  }, [orders, query, preset, now, sortColumn, sortOrder]);
+
+  const totalPages = Math.ceil(filtered.length / ROWS_PER_PAGE);
+  const paginated = filtered.slice(page * ROWS_PER_PAGE, (page + 1) * ROWS_PER_PAGE);
 
   const counts = useMemo(() => {
     const DAY = 86_400_000;
@@ -88,15 +146,15 @@ export default function OrdersPage() {
           <Input
             placeholder="Search by order id, agent, txid…"
             value={query}
-            onChange={(e) => setQuery(e.target.value)}
+            onChange={(e) => handleQueryChange(e.target.value)}
           />
         </div>
-        <FilterChip active={preset === 'all'} onClick={() => setPreset('all')} count={counts.all}>
+        <FilterChip active={preset === 'all'} onClick={() => handlePresetChange('all')} count={counts.all}>
           All
         </FilterChip>
         <FilterChip
           active={preset === 'in_flight'}
-          onClick={() => setPreset('in_flight')}
+          onClick={() => handlePresetChange('in_flight')}
           count={counts.in_flight}
           tone="yellow"
         >
@@ -104,7 +162,7 @@ export default function OrdersPage() {
         </FilterChip>
         <FilterChip
           active={preset === 'delivered_7d'}
-          onClick={() => setPreset('delivered_7d')}
+          onClick={() => handlePresetChange('delivered_7d')}
           count={counts.delivered_7d}
           tone="green"
         >
@@ -112,7 +170,7 @@ export default function OrdersPage() {
         </FilterChip>
         <FilterChip
           active={preset === 'failed_today'}
-          onClick={() => setPreset('failed_today')}
+          onClick={() => handlePresetChange('failed_today')}
           count={counts.failed_today}
           tone="red"
         >
@@ -120,7 +178,7 @@ export default function OrdersPage() {
         </FilterChip>
         <FilterChip
           active={preset === 'refunded'}
-          onClick={() => setPreset('refunded')}
+          onClick={() => handlePresetChange('refunded')}
           count={counts.refunded}
           tone="blue"
         >
@@ -131,8 +189,30 @@ export default function OrdersPage() {
       <Card padding={0}>
         {filtered.length === 0 ? (
           <EmptyState
-            title={orders.length === 0 ? 'No orders yet' : 'No orders match your filters'}
-            description="Orders appear here the moment an agent creates one — live over SSE."
+            title="No orders found"
+            description={
+              orders.length === 0
+                ? 'Orders appear here the moment an agent creates one — live over SSE. Create a test order to get started.'
+                : 'No orders match your current filters. Adjust the search or create a new test order.'
+            }
+            action={
+              <div style={{ display: 'flex', gap: '0.5rem', flexWrap: 'wrap', justifyContent: 'center' }}>
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={() => router.push('/dashboard/developer')}
+                >
+                  Create Order
+                </Button>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => window.open('https://github.com/Stellarkard/Stellar_Card#readme', '_blank', 'noreferrer')}
+                >
+                  View Documentation
+                </Button>
+              </div>
+            }
           />
         ) : (
           <table>
@@ -140,14 +220,34 @@ export default function OrdersPage() {
               <tr>
                 <th>Order</th>
                 <th>Agent</th>
-                <th style={{ textAlign: 'right' }}>Amount</th>
+                <SortHeader
+                  label={SORT_LABELS.amount_usdc}
+                  column="amount_usdc"
+                  active={sortColumn === 'amount_usdc'}
+                  order={sortColumn === 'amount_usdc' ? sortOrder : null}
+                  onSort={applySort}
+                  align="right"
+                />
                 <th>Asset</th>
-                <th>Status</th>
-                <th>When</th>
+                <SortHeader
+                  label={SORT_LABELS.status}
+                  column="status"
+                  active={sortColumn === 'status'}
+                  order={sortColumn === 'status' ? sortOrder : null}
+                  onSort={applySort}
+                />
+                <SortHeader
+                  label={SORT_LABELS.created_at}
+                  column="created_at"
+                  active={sortColumn === 'created_at'}
+                  order={sortColumn === 'created_at' ? sortOrder : null}
+                  onSort={applySort}
+                />
+                <th aria-label="Actions" />
               </tr>
             </thead>
             <tbody>
-              {filtered.slice(0, 200).map((o) => (
+              {paginated.map((o) => (
                 <tr key={o.id} onClick={() => setSelected(o)} style={{ cursor: 'pointer' }}>
                   <td
                     style={{
@@ -156,7 +256,10 @@ export default function OrdersPage() {
                       color: 'var(--fg)',
                     }}
                   >
-                    {o.id.slice(0, 8)}
+                    <span style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                      {o.id.slice(0, 8)}
+                      <CopyButton value={o.id} label="Copy order ID" />
+                    </span>
                   </td>
                   <td style={{ fontSize: '0.76rem' }}>
                     {o.api_key_label || o.api_key_id.slice(0, 8)}
@@ -185,12 +288,68 @@ export default function OrdersPage() {
                   <td style={{ color: 'var(--fg-dim)', fontSize: '0.72rem' }}>
                     {timeAgo(o.created_at)}
                   </td>
+                  <td onClick={(e) => e.stopPropagation()}>
+                    {o.status === 'failed' && (
+                      <RetryFulfillmentButton order={o} onDone={() => push('Retry queued for fulfillment', 'success')} />
+                    )}
+                  </td>
                 </tr>
               ))}
             </tbody>
           </table>
         )}
       </Card>
+
+      {totalPages > 1 && (
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            fontSize: '0.72rem',
+            color: 'var(--fg-dim)',
+          }}
+        >
+          <span>
+            Showing {page * ROWS_PER_PAGE + 1}–{Math.min((page + 1) * ROWS_PER_PAGE, filtered.length)} of {filtered.length}
+          </span>
+          <div style={{ display: 'flex', gap: '0.4rem' }}>
+            <button
+              onClick={() => setPage((p) => Math.max(0, p - 1))}
+              disabled={page === 0}
+              style={{
+                padding: '0.3rem 0.6rem',
+                border: '1px solid var(--border)',
+                borderRadius: 4,
+                background: 'var(--surface)',
+                color: page === 0 ? 'var(--fg-dim)' : 'var(--fg)',
+                cursor: page === 0 ? 'not-allowed' : 'pointer',
+                fontSize: '0.72rem',
+              }}
+            >
+              ← Prev
+            </button>
+            <span style={{ padding: '0.3rem 0.5rem' }}>
+              {page + 1} / {totalPages}
+            </span>
+            <button
+              onClick={() => setPage((p) => Math.min(totalPages - 1, p + 1))}
+              disabled={page >= totalPages - 1}
+              style={{
+                padding: '0.3rem 0.6rem',
+                border: '1px solid var(--border)',
+                borderRadius: 4,
+                background: 'var(--surface)',
+                color: page >= totalPages - 1 ? 'var(--fg-dim)' : 'var(--fg)',
+                cursor: page >= totalPages - 1 ? 'not-allowed' : 'pointer',
+                fontSize: '0.72rem',
+              }}
+            >
+              Next →
+            </button>
+          </div>
+        </div>
+      )}
 
       {selected && (
         <OrderDrawer
@@ -200,6 +359,175 @@ export default function OrdersPage() {
         />
       )}
     </PageContainer>
+  );
+}
+
+function SortHeader({
+  label,
+  column,
+  active,
+  order,
+  onSort,
+  align,
+}: {
+  label: string;
+  column: SortColumn;
+  active: boolean;
+  order: SortOrder | null;
+  onSort: (column: SortColumn) => void;
+  align?: 'right';
+}) {
+  const ariaSort = !active ? 'none' : order === 'asc' ? 'ascending' : 'descending';
+  return (
+    <th
+      aria-sort={ariaSort}
+      style={{ textAlign: align ?? 'left', cursor: 'pointer', userSelect: 'none' }}
+    >
+      <button
+        type="button"
+        onClick={() => onSort(column)}
+        style={{
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: 4,
+          background: 'transparent',
+          border: 'none',
+          color: 'inherit',
+          font: 'inherit',
+          cursor: 'pointer',
+          padding: 0,
+        }}
+      >
+        {label}
+        {(!active || !order) && <ChevronsUpDown />}
+        {active && order === 'asc' && <ChevronUp />}
+        {active && order === 'desc' && <ChevronDown />}
+      </button>
+    </th>
+  );
+}
+
+function ChevronUp() {
+  return (
+    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+      <path d="M18 15l-6-6-6 6" />
+    </svg>
+  );
+}
+
+function ChevronDown() {
+  return (
+    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+      <path d="M6 9l6 6 6-6" />
+    </svg>
+  );
+}
+
+function ChevronsUpDown() {
+  return (
+    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true" opacity="0.45">
+      <path d="M7 15l5 5 5-5M7 9l5-5 5 5" />
+    </svg>
+  );
+}
+
+function RetryFulfillmentButton({
+  order,
+  onDone,
+}: {
+  order: Order;
+  onDone: () => void;
+}) {
+  const { push } = useToast();
+  const [open, setOpen] = useState(false);
+  const [loading, setLoading] = useState(false);
+
+  async function confirmRetry() {
+    setLoading(true);
+    try {
+      await retryOrderFulfillment(order.id);
+      setOpen(false);
+      onDone();
+    } catch (err) {
+      push(err instanceof Error ? err.message : 'Retry failed', 'error');
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  return (
+    <>
+      <button
+        type="button"
+        aria-label="Retry fulfillment"
+        title="Retry fulfillment"
+        onClick={() => setOpen(true)}
+        disabled={loading}
+        style={{
+          display: 'inline-flex',
+          alignItems: 'center',
+          gap: 4,
+          padding: '0.25rem 0.45rem',
+          border: '1px solid var(--border)',
+          borderRadius: 4,
+          background: 'var(--surface)',
+          color: loading ? 'var(--fg-dim)' : 'var(--fg)',
+          cursor: loading ? 'not-allowed' : 'pointer',
+          fontSize: '0.68rem',
+        }}
+      >
+        {loading ? (
+          <span
+            aria-hidden="true"
+            style={{
+              width: 10,
+              height: 10,
+              border: '2px solid var(--border)',
+              borderTopColor: 'var(--fg)',
+              borderRadius: '50%',
+              display: 'inline-block',
+              animation: 'spin 0.7s linear infinite',
+            }}
+          />
+        ) : (
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true">
+            <path d="M23 4v6h-6" />
+            <path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10" />
+          </svg>
+        )}
+        Retry
+        <style>{`@keyframes spin { to { transform: rotate(360deg); } }`}</style>
+      </button>
+
+      <Modal
+        open={open}
+        onClose={() => !loading && setOpen(false)}
+        title="Retry fulfillment?"
+        description={
+          order.error
+            ? `Last error: ${order.error}`
+            : 'This order previously failed. Confirm to re-queue fulfillment.'
+        }
+        size="sm"
+        role="alertdialog"
+        footer={
+          <div style={{ display: 'flex', gap: '0.5rem', justifyContent: 'flex-end' }}>
+            <Button variant="ghost" size="sm" onClick={() => setOpen(false)} disabled={loading}>
+              Cancel
+            </Button>
+            <Button variant="primary" size="sm" onClick={() => void confirmRetry()} disabled={loading}>
+              {loading ? 'Queuing…' : 'Confirm retry'}
+            </Button>
+          </div>
+        }
+      >
+        <div style={{ fontSize: '0.78rem', color: 'var(--fg-dim)' }}>
+          Order <span style={{ fontFamily: 'var(--font-mono)' }}>{order.id.slice(0, 8)}</span>
+          {' · '}
+          {formatUsd(order.amount_usdc)}
+        </div>
+      </Modal>
+    </>
   );
 }
 
@@ -223,7 +551,19 @@ function OrderDrawer({
         </div>
 
         <Row label="Order ID">
-          <span style={{ fontFamily: 'var(--font-mono)', fontSize: '0.75rem' }}>{order.id}</span>
+          <span
+            style={{
+              fontFamily: 'var(--font-mono)',
+              fontSize: '0.75rem',
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 4,
+              wordBreak: 'break-all',
+            }}
+          >
+            {order.id}
+            <CopyButton value={order.id} label="Copy order ID" />
+          </span>
         </Row>
         <Row label="Agent">{agentLabel || order.api_key_id.slice(0, 8)}</Row>
         <Row label="Amount">
@@ -236,20 +576,29 @@ function OrderDrawer({
         </Row>
         {order.stellar_txid && (
           <Row label="Stellar txid">
-            <a
-              href={`https://stellar.expert/explorer/public/tx/${order.stellar_txid}`}
-              target="_blank"
-              rel="noreferrer"
+            <span
               style={{
-                fontFamily: 'var(--font-mono)',
-                fontSize: '0.72rem',
-                color: 'var(--green)',
-                textDecoration: 'none',
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 4,
                 wordBreak: 'break-all',
               }}
             >
-              {order.stellar_txid.slice(0, 10)}…{order.stellar_txid.slice(-8)} ↗
-            </a>
+              <a
+                href={`https://stellar.expert/explorer/public/tx/${order.stellar_txid}`}
+                target="_blank"
+                rel="noreferrer"
+                style={{
+                  fontFamily: 'var(--font-mono)',
+                  fontSize: '0.72rem',
+                  color: 'var(--green)',
+                  textDecoration: 'none',
+                }}
+              >
+                {order.stellar_txid.slice(0, 10)}…{order.stellar_txid.slice(-8)} ↗
+              </a>
+              <CopyButton value={order.stellar_txid} label="Copy transaction hash" />
+            </span>
           </Row>
         )}
         {order.card_brand && <Row label="Card brand">{order.card_brand}</Row>}
@@ -299,5 +648,13 @@ function Row({ label, children }: { label: string; children: React.ReactNode }) 
       </div>
       <div style={{ fontSize: '0.8rem', color: 'var(--fg)' }}>{children}</div>
     </div>
+  );
+}
+
+export default function OrdersPage() {
+  return (
+    <Suspense fallback={null}>
+      <OrdersPageInner />
+    </Suspense>
   );
 }

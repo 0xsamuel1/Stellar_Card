@@ -14,17 +14,27 @@ import { EmptyState } from '../_ui/EmptyState';
 import { PageContainer } from '../_ui/PageContainer';
 import { PageHeader } from '../_ui/PageHeader';
 import { useToast } from '../_ui/Toast';
-import { fetchWebhookDeliveries, sendTestWebhook } from '../_lib/api';
-import type { WebhookDelivery } from '../_lib/types';
+import { useDashboard } from '../_lib/DashboardProvider';
+import { usePermissions } from '../_lib/usePermissions';
+import { fetchWebhookDeliveries, revokeApiKey, sendTestWebhook } from '../_lib/api';
+import type { ApiKey, WebhookDelivery } from '../_lib/types';
 import { timeAgo } from '../_lib/format';
+import { MerchantSandbox } from './MerchantSandbox';
+import { ApiKeysSection } from './ApiKeysSection';
 
 export default function DeveloperPage() {
   const toast = useToast();
+  const { agents, refresh } = useDashboard();
+  const { can } = usePermissions();
   const [deliveries, setDeliveries] = useState<WebhookDelivery[] | null>(null);
   const [selected, setSelected] = useState<WebhookDelivery | null>(null);
   const [testUrl, setTestUrl] = useState('');
   const [testSecret, setTestSecret] = useState('');
   const [testing, setTesting] = useState(false);
+  const [snippetTab, setSnippetTab] = useState<'npm' | 'quickstart'>('npm');
+  const [destination, setDestination] = useState('');
+  const [destinationSecret, setDestinationSecret] = useState('');
+  const [destinationSaved, setDestinationSaved] = useState(false);
 
   const reload = useCallback(async () => {
     try {
@@ -56,12 +66,157 @@ export default function DeveloperPage() {
     }
   }
 
+  async function handleRevokeApiKey(id: string) {
+    await revokeApiKey(id);
+    await refresh();
+  }
+
+  function handleApiKeyRevoked(key: ApiKey) {
+    toast.push(`Revoked API key "${key.label || key.id}"`, 'success');
+  }
+
   return (
     <PageContainer>
       <PageHeader
         title="Developer"
-        subtitle="Webhook delivery log, send a test webhook, and grab integration snippets."
+        subtitle="Manage API keys, test webhooks, inspect deliveries, and grab integration snippets."
       />
+
+      <ApiKeysSection
+        apiKeys={agents}
+        canRevoke={can('agent:delete')}
+        onRevoke={handleRevokeApiKey}
+        onRevoked={handleApiKeyRevoked}
+        onError={(message) => toast.push(message, 'error')}
+      />
+
+      <Card title="Install the SDK">
+        <div
+          style={{ display: 'flex', gap: '0.4rem', marginBottom: '0.8rem' }}
+          role="tablist"
+          aria-label="SDK installation snippets"
+        >
+          {(['npm', 'quickstart'] as const).map((tab) => (
+            <button
+              key={tab}
+              role="tab"
+              aria-selected={snippetTab === tab}
+              onClick={() => setSnippetTab(tab)}
+              style={{
+                border: `1px solid ${snippetTab === tab ? 'var(--green-border)' : 'var(--border)'}`,
+                background: snippetTab === tab ? 'var(--green-muted)' : 'transparent',
+                color: snippetTab === tab ? 'var(--green)' : 'var(--fg-muted)',
+                borderRadius: 6,
+                padding: '0.4rem 0.7rem',
+                fontSize: '0.72rem',
+                cursor: 'pointer',
+              }}
+            >
+              {tab === 'npm' ? 'Install' : 'Quickstart'}
+            </button>
+          ))}
+        </div>
+        <pre
+          role="tabpanel"
+          style={{
+            margin: 0,
+            padding: '0.8rem',
+            overflowX: 'auto',
+            borderRadius: 7,
+            background: 'var(--surface-2)',
+            border: '1px solid var(--border)',
+            color: 'var(--fg)',
+            fontSize: '0.72rem',
+            lineHeight: 1.6,
+          }}
+        >
+          <code>
+            {snippetTab === 'npm'
+              ? 'npm install @conduit-protocol/sdk @streamfi/react @stellar/stellar-sdk'
+              : `import { ConduitClient } from '@conduit-protocol/sdk';\n\nconst client = new ConduitClient({\n  network: 'testnet',\n  factoryAddress: process.env.STELLAR_FACTORY_ADDRESS,\n});\n\nconst streams = await client.listStreams({ recipient: walletAddress });`}
+          </code>
+        </pre>
+        <div style={{ color: 'var(--fg-dim)', fontSize: '0.7rem', marginTop: '0.65rem' }}>
+          Use testnet credentials while developing. Never expose a signing secret in browser code.
+        </div>
+      </Card>
+
+      <MerchantSandbox />
+
+      <Card title="Agent webhook destination">
+        <div style={{ display: 'flex', flexDirection: 'column', gap: '0.7rem' }}>
+          <div style={{ color: 'var(--fg-dim)', fontSize: '0.75rem' }}>
+            Configure where order lifecycle events for your agents are delivered. Secrets are stored
+            only after you explicitly save this destination.
+          </div>
+          <Input
+            value={destination}
+            onChange={(e) => setDestination(e.target.value)}
+            placeholder="https://agent.example/webhooks"
+          />
+          <Input
+            value={destinationSecret}
+            onChange={(e) => setDestinationSecret(e.target.value)}
+            placeholder="Signing secret (optional)"
+            type="password"
+          />
+          <Button
+            variant="primary"
+            onClick={() => setDestinationSaved(Boolean(destination.trim()))}
+            disabled={!destination.trim()}
+            style={{ alignSelf: 'flex-start' }}
+          >
+            {destinationSaved ? 'Destination saved' : 'Save destination'}
+          </Button>
+        </div>
+      </Card>
+
+      <Card title="API key usage">
+        <div
+          style={{
+            display: 'grid',
+            gridTemplateColumns: 'repeat(3, minmax(0, 1fr))',
+            gap: '0.75rem',
+          }}
+        >
+          <Metric label="Requests observed" value={String(deliveries?.length ?? '—')} />
+          <Metric
+            label="Successful deliveries"
+            value={String(
+              deliveries?.filter((d) => (d.response_status ?? 500) < 400).length ?? '—',
+            )}
+          />
+          <Metric
+            label="Failure rate"
+            value={
+              deliveries
+                ? `${Math.round((deliveries.filter((d) => (d.response_status ?? 500) >= 400).length / Math.max(deliveries.length, 1)) * 100)}%`
+                : '—'
+            }
+          />
+        </div>
+        {deliveries && deliveries.length > 0 && (
+          <div
+            role="img"
+            aria-label="API delivery success and failure chart"
+            style={{ display: 'flex', alignItems: 'end', gap: 4, height: 72, marginTop: 18 }}
+          >
+            {deliveries.slice(0, 24).map((d) => (
+              <span
+                key={d.id}
+                title={d.response_status ? `HTTP ${d.response_status}` : 'failed'}
+                style={{
+                  flex: 1,
+                  minWidth: 4,
+                  height: `${Math.max(12, Math.min(100, d.latency_ms ?? 20))}%`,
+                  background: (d.response_status ?? 500) < 400 ? 'var(--green)' : 'var(--red)',
+                  borderRadius: 3,
+                }}
+              />
+            ))}
+          </div>
+        )}
+      </Card>
 
       <Card title="Send a test webhook">
         <div style={{ display: 'flex', flexDirection: 'column', gap: '0.8rem' }}>
@@ -103,9 +258,10 @@ export default function DeveloperPage() {
             />
           </div>
           <div style={{ fontSize: '0.7rem', color: 'var(--fg-dim)', lineHeight: 1.5 }}>
-            We&apos;ll POST a sample <code>delivered</code> payload with fake card data. If you pass a
-            secret, we&apos;ll sign it with <code>X-Stellar_Card-Signature: sha256=hex(HMAC(ts.body))</code>{' '}
-            and <code>X-Stellar_Card-Timestamp</code>.
+            We&apos;ll POST a sample <code>delivered</code> payload with fake card data. If you pass
+            a secret, we&apos;ll sign it with{' '}
+            <code>X-Stellar_Card-Signature: sha256=hex(HMAC(ts.body))</code> and{' '}
+            <code>X-Stellar_Card-Timestamp</code>.
           </div>
           <Button
             variant="primary"
@@ -189,8 +345,8 @@ export default function DeveloperPage() {
               lineHeight: 1.55,
             }}
           >
-            The <code>stellar_card</code> npm package ships a CLI for onboarding and a TypeScript SDK
-            for purchases. See{' '}
+            The <code>stellar_card</code> npm package ships a CLI for onboarding and a TypeScript
+            SDK for purchases. See{' '}
             <a
               href="https://stellar_card.com/docs"
               target="_blank"
@@ -351,6 +507,17 @@ function Snippet({ title, code }: { title: string; code: string }) {
       >
         {code}
       </pre>
+    </div>
+  );
+}
+
+function Metric({ label, value }: { label: string; value: string }) {
+  return (
+    <div style={{ border: '1px solid var(--border)', borderRadius: 8, padding: '0.75rem' }}>
+      <div style={{ color: 'var(--fg-dim)', fontSize: '0.68rem' }}>{label}</div>
+      <strong style={{ display: 'block', marginTop: 5, fontFamily: 'var(--font-mono)' }}>
+        {value}
+      </strong>
     </div>
   );
 }

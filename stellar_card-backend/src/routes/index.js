@@ -47,11 +47,12 @@ const { rateLimit, ipKeyGenerator } = require('express-rate-limit');
 const auth = require('../middleware/auth');
 const versionRouter = require('../api/version');
 const statusRouter = require('../api/status');
-const docsRouter = require('../api/docs');
+const jwksRouter = require('../api/jwks');
 const agentClaimRouter = require('../api/agent-claim');
 const agentRouter = require('../api/agent');
 const usageRouter = require('../api/usage');
 const ordersRouter = require('../api/orders');
+const cardsRouter = require('../api/cards');
 const authRouter = require('../api/auth');
 // Legacy /admin/* router was retired with the ampersand dashboard
 // rewrite. The /dashboard surface is the canonical operator API and is
@@ -162,11 +163,7 @@ function registerRoutes(app) {
   // ── Unauthenticated surface ────────────────────────────────────────
   app.use(versionRouter);
   app.use(statusRouter);
-  // The published contract, and Swagger UI over it. Unauthenticated by
-  // design: an integrator has to be able to read the API before they
-  // have a key to call it with. Only the public and agent-facing routes
-  // are described — see the scope note in api/openapi.js.
-  app.use(docsRouter);
+  app.use(jwksRouter);
 
   // Rule 2: claim redemption predates the api key it hands out.
   app.use('/v1', agentClaimRouter);
@@ -189,6 +186,13 @@ function registerRoutes(app) {
   app.use('/v1/orders', ordersRouter);
   app.use('/v1', usageRouter);
   app.use('/v1', agentRouter);
+
+  // ── Authenticated cardholder surface ───────────────────────────────
+  // Virtual card lifecycle (freeze / terminate) lives under /api/cards.
+  // Mounted after the /v1 auth boundary and the agent surface so the
+  // ordering rules in the module header are untouched; the router
+  // enforces card ownership itself via its own middleware.
+  app.use('/api/cards', auth, cardsRouter);
 
   // ── Operator surface ───────────────────────────────────────────────
   app.use('/auth', authRouter);

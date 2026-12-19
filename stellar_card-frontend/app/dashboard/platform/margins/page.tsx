@@ -4,16 +4,27 @@
 
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { useDashboard } from '../../_lib/DashboardProvider';
 import { PageContainer } from '../../_ui/PageContainer';
 import { PageHeader } from '../../_ui/PageHeader';
 import { Card } from '../../_ui/Card';
+import { Button } from '../../_ui/Button';
 import { KpiRow, KpiTile } from '../../_ui/KpiTile';
 import { EmptyState } from '../../_ui/EmptyState';
 import { fetchPlatformMargins, type PlatformMargins } from '../../_lib/api';
 import { timeAgo, formatUsd } from '../../_lib/format';
+import { FeeConfigForm } from './FeeConfigForm';
+import {
+  buildAccountingCsv,
+  buildReconciliationReport,
+  formatPeriodLabel,
+  formatUsdFixed,
+  formatXlmFixed,
+  getAccountingCsvFilename,
+  getAvailablePeriods,
+} from '../../_lib/platformReconciliation';
 
 const TH: React.CSSProperties = {
   padding: '0.6rem 0.75rem',
@@ -37,11 +48,38 @@ const TD: React.CSSProperties = {
   whiteSpace: 'nowrap',
 };
 
+const SELECT_STYLE: React.CSSProperties = {
+  padding: '0.35rem 0.55rem',
+  background: 'var(--surface)',
+  border: '1px solid var(--border)',
+  borderRadius: 6,
+  color: 'var(--fg)',
+  fontSize: '0.72rem',
+  fontFamily: 'var(--font-mono)',
+};
+
+const MONTH_OPTIONS = [
+  { value: 1, label: 'January' },
+  { value: 2, label: 'February' },
+  { value: 3, label: 'March' },
+  { value: 4, label: 'April' },
+  { value: 5, label: 'May' },
+  { value: 6, label: 'June' },
+  { value: 7, label: 'July' },
+  { value: 8, label: 'August' },
+  { value: 9, label: 'September' },
+  { value: 10, label: 'October' },
+  { value: 11, label: 'November' },
+  { value: 12, label: 'December' },
+];
+
 export default function PlatformMarginsPage() {
   const router = useRouter();
   const { user } = useDashboard();
   const [data, setData] = useState<PlatformMargins | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [selectedYear, setSelectedYear] = useState<number>(() => new Date().getUTCFullYear());
+  const [selectedMonth, setSelectedMonth] = useState<number>(() => new Date().getUTCMonth() + 1);
 
   useEffect(() => {
     if (user && !user.is_platform_owner) router.replace('/dashboard/overview');
@@ -64,6 +102,30 @@ export default function PlatformMarginsPage() {
     };
   }, [user?.is_platform_owner]);
 
+  const availableYears = useMemo(() => {
+    const periods = getAvailablePeriods(data?.orders ?? []);
+    const years = new Set<number>([selectedYear, ...periods.map((p) => p.year)]);
+    return [...years].sort((a, b) => b - a);
+  }, [data?.orders, selectedYear]);
+
+  const reconciliation = useMemo(
+    () => buildReconciliationReport(data?.orders ?? [], selectedYear, selectedMonth),
+    [data?.orders, selectedYear, selectedMonth],
+  );
+
+  const handleExportCsv = () => {
+    const csv = buildAccountingCsv(reconciliation);
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = getAccountingCsvFilename(selectedYear, selectedMonth);
+    document.body.appendChild(anchor);
+    anchor.click();
+    document.body.removeChild(anchor);
+    URL.revokeObjectURL(url);
+  };
+
   if (!user?.is_platform_owner) return null;
 
   const s = data?.summary;
@@ -72,8 +134,41 @@ export default function PlatformMarginsPage() {
     <PageContainer>
       <PageHeader
         title="Margins"
-        subtitle="Per-order revenue, cost of sale, and margin. Only orders with real settlement data are included in the totals."
+        subtitle="Per-order revenue, cost of sale, and monthly accounting reconciliation. Only orders with real settlement data are included in the totals."
+        actions={
+          <div style={{ display: 'flex', gap: '0.5rem', alignItems: 'center', flexWrap: 'wrap' }}>
+            <select
+              aria-label="Reconciliation month"
+              value={selectedMonth}
+              onChange={(e) => setSelectedMonth(Number(e.target.value))}
+              style={SELECT_STYLE}
+            >
+              {MONTH_OPTIONS.map((m) => (
+                <option key={m.value} value={m.value}>
+                  {m.label}
+                </option>
+              ))}
+            </select>
+            <select
+              aria-label="Reconciliation year"
+              value={selectedYear}
+              onChange={(e) => setSelectedYear(Number(e.target.value))}
+              style={SELECT_STYLE}
+            >
+              {availableYears.map((yr) => (
+                <option key={yr} value={yr}>
+                  {yr}
+                </option>
+              ))}
+            </select>
+            <Button variant="primary" size="sm" onClick={handleExportCsv} disabled={!data}>
+              Export Accounting CSV
+            </Button>
+          </div>
+        }
       />
+
+      <FeeConfigForm />
 
       {error && (
         <Card>
@@ -112,6 +207,94 @@ export default function PlatformMarginsPage() {
             }
           />
         </KpiRow>
+      )}
+
+      {data && (
+        <Card
+          title={`Accounting Reconciliation — ${formatPeriodLabel(selectedYear, selectedMonth)} (QuickBooks / Xero)`}
+          actions={
+            <span
+              style={{
+                fontSize: '0.68rem',
+                fontFamily: 'var(--font-mono)',
+                color: reconciliation.accuracy.accurate ? 'var(--green)' : 'var(--red)',
+              }}
+            >
+              {reconciliation.accuracy.accurate
+                ? `Precision verified (USD 2dp / XLM 7dp, Δ $${formatUsdFixed(reconciliation.accuracy.roundingDeltaUsd)})`
+                : `Precision issue: ${reconciliation.accuracy.issues[0]}`}
+            </span>
+          }
+          padding={0}
+        >
+          <div style={{ overflowX: 'auto' }}>
+            <table style={{ width: '100%', borderCollapse: 'collapse', minWidth: 780 }}>
+              <thead>
+                <tr>
+                  <th style={TH}>Period</th>
+                  <th style={{ ...TH, textAlign: 'right' }}>Orders (Settled)</th>
+                  <th style={{ ...TH, textAlign: 'right' }}>Gross Payment Volume</th>
+                  <th style={{ ...TH, textAlign: 'right' }}>Cost of Goods (VCC)</th>
+                  <th style={{ ...TH, textAlign: 'right' }}>Fee Income</th>
+                  <th style={{ ...TH, textAlign: 'right' }}>Interchange Split</th>
+                  <th style={{ ...TH, textAlign: 'right' }}>Network Fees</th>
+                  <th style={{ ...TH, textAlign: 'right' }}>Net Margin</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td style={TD}>{reconciliation.period.label}</td>
+                  <td style={{ ...TD, textAlign: 'right', color: 'var(--fg-dim)' }}>
+                    {reconciliation.orderCount} ({reconciliation.ordersWithCostData})
+                  </td>
+                  <td style={{ ...TD, textAlign: 'right' }}>
+                    {formatUsd(reconciliation.grossPaymentVolumeUsd)}
+                  </td>
+                  <td style={{ ...TD, textAlign: 'right', color: 'var(--fg-dim)' }}>
+                    {formatUsd(reconciliation.costOfGoodsVccUsd)}
+                  </td>
+                  <td style={{ ...TD, textAlign: 'right' }}>
+                    {formatUsd(reconciliation.feeIncomeUsd)}
+                  </td>
+                  <td style={{ ...TD, textAlign: 'right', color: 'var(--fg-dim)' }}>
+                    {formatUsd(reconciliation.interchangeSplitUsd)}
+                  </td>
+                  <td style={{ ...TD, textAlign: 'right', color: 'var(--fg-dim)' }}>
+                    {formatXlmFixed(reconciliation.networkFeeXlm)} XLM (
+                    {formatUsd(reconciliation.networkFeeUsd)})
+                  </td>
+                  <td
+                    style={{
+                      ...TD,
+                      textAlign: 'right',
+                      fontWeight: 600,
+                      color: reconciliation.netMarginUsd >= 0 ? 'var(--green)' : 'var(--red)',
+                    }}
+                  >
+                    {formatUsd(reconciliation.netMarginUsd)}
+                    {reconciliation.netMarginPct !== null
+                      ? ` (${reconciliation.netMarginPct}%)`
+                      : ''}
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          {reconciliation.ordersWithoutCostData > 0 && (
+            <div
+              style={{
+                padding: '0.65rem 0.75rem',
+                fontSize: '0.7rem',
+                fontFamily: 'var(--font-mono)',
+                color: 'var(--fg-dim)',
+                borderTop: '1px solid var(--border)',
+              }}
+            >
+              {reconciliation.ordersWithoutCostData} order(s) in {reconciliation.period.label} lack
+              settlement cost data and are included in Gross Payment Volume only.
+            </div>
+          )}
+        </Card>
       )}
 
       {data && data.orders.length === 0 && (

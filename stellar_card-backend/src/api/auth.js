@@ -21,7 +21,6 @@ const { sendLoginCode } = require('../lib/email');
 const { isPlatformOwner } = require('../lib/platform');
 const { recordAudit } = require('../lib/audit');
 const { validate, patternString } = require('../lib/validate');
-const { asyncHandler } = require('../middleware/async-handler');
 
 const router = Router();
 
@@ -87,58 +86,6 @@ function generateCode() {
 function normalizeEmail(email) {
   return email.trim().toLowerCase();
 }
-
-// ── Request schemas ────────────────────────────────────────────────────────
-//
-// Declared with the non-coercing primitives from lib/validate.js, for the
-// same reason the order schemas are: `validate()` writes the parsed value
-// back onto `req.body`, and a coercing schema would hand the handler a
-// value that is no longer the one the client sent. `normalizeEmail()` owns
-// the trim + lowercase, so the schema tests the trimmed form without
-// rewriting it.
-
-// A plain local-part@domain.tld shape. Deliberately not RFC 5322
-// exhaustive: this is a login-code destination, not a mailbox existence
-// check, and the code that gets mailed is the real proof of ownership.
-const EMAIL_SHAPE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-
-// Adversarial audit F1-auth (2026-04-15): a body with no Content-Type, an
-// array body, or a null body used to crash `const { email } = req.body`
-// with "Cannot destructure property 'email' of 'undefined'" and return a
-// 500 instead of a clear 400. `validate({ body })` performs that guard
-// before the schema runs, so it now applies to both routes uniformly.
-const LoginBody = z
-  .object({
-    email: patternString(EMAIL_SHAPE, 'A valid email address is required.', { trim: true }),
-  })
-  .passthrough();
-
-const validateLogin = validate({
-  body: LoginBody,
-  errorCodes: { email: 'invalid_email' },
-});
-
-// /auth/verify is an authentication boundary, so both fields share one
-// error code AND one message: telling a caller which half was wrong
-// tells them which half was right. The pre-schema guard checked
-// truthiness before type, so an array email reached
-// `normalizeEmail(email).trim()` — a method arrays do not have — and
-// returned 500. `patternString` rejects a non-string with the field's own
-// message rather than Zod's "Expected string", which is what keeps the
-// two responses byte-identical.
-const VERIFY_FIELDS_MESSAGE = 'email and code are required strings.';
-
-const VerifyBody = z
-  .object({
-    email: patternString(/\S/, VERIFY_FIELDS_MESSAGE),
-    code: patternString(/\S/, VERIFY_FIELDS_MESSAGE),
-  })
-  .passthrough();
-
-const validateVerify = validate({
-  body: VerifyBody,
-  errorCodes: { email: 'missing_fields', code: 'missing_fields' },
-});
 
 // Adversarial audit F2-auth (2026-04-15): coerce client IP to a
 // single string. `req.headers['x-forwarded-for']` is typed
@@ -209,6 +156,30 @@ router.post(
         // Return generic success to avoid disclosing that the instance is unconfigured
         return res.json({ ok: true });
       }
+// validateLogin covers adversarial audit F1-auth (a body with no
+// Content-Type, an array body, or a null body used to crash the
+// destructure with "Cannot destructure property 'email' of 'undefined'"
+// and return 500 instead of a clear 400) as well as the address shape.
+//
+// The schema is declared once, next to the route, in the shared
+// validate() middleware (src/lib/validate.js) rather than as an inline
+// guard. Both forms reject a non-object body with `invalid_request` and
+// a bad address with `invalid_email`; validate() additionally keeps
+// unknown keys on the body (`.passthrough()`) so this route's contract
+// is unchanged, and reports the offending field rather than the whole
+// body.
+router.post('/login', loginLimiter, validateLogin, async (req, res) => {
+  const { email } = req.body;
+  const addr = normalizeEmail(email);
+
+  // Bootstrap guard: if OWNER_EMAIL is set and no users exist yet, reject non-matching emails.
+  // Prevents a race where a stranger claims owner on a fresh instance before the real owner.
+  const ownerEmail = process.env.OWNER_EMAIL?.trim().toLowerCase();
+  if (ownerEmail) {
+    const userCount = /** @type {any} */ (db.prepare(`SELECT COUNT(*) AS n FROM users`).get()).n;
+    if (userCount === 0 && addr !== ownerEmail) {
+      // Return generic success to avoid disclosing that the instance is unconfigured
+      return res.json({ ok: true });
     }
 
     // Rate limit: max 3 active (unused, unexpired) codes per email per window

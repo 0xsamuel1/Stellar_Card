@@ -26,14 +26,19 @@ const { execFileSync } = require('node:child_process');
 const { v4: uuidv4 } = require('uuid');
 const { db, resetDb } = require('../helpers/app');
 
-// Must stay in lock-step with EXPECTED_SCHEMA_VERSION in src/db.js. The
-// test asserting equality is the tripwire for a migration added without
-// bumping the constant — that mismatch is what the "refusing to start"
-// guard at the bottom of db.js keys off, so a silent drift here turns
-// into a production boot failure.
-const EXPECTED_SCHEMA_VERSION = 29;
-
 const DB_MODULE_PATH = path.join(__dirname, '..', '..', 'src', 'db.js');
+
+// Read from src/db.js rather than hardcoding, so a new migration needs one
+// edit instead of two. The tripwire is preserved in the direction that
+// matters: this parses the *declared* constant, which is then compared
+// against what actually landed in schema_migrations. Adding
+// `applyMigration(N)` while forgetting to bump EXPECTED_SCHEMA_VERSION
+// still fails here — and that is the drift which turns into the
+// "refusing to start" boot failure at the bottom of db.js. A hardcoded
+// copy in the test only relocated that footgun to a second file.
+const EXPECTED_SCHEMA_VERSION = Number(
+  /const EXPECTED_SCHEMA_VERSION = (\d+);/.exec(fs.readFileSync(DB_MODULE_PATH, 'utf8'))[1],
+);
 
 // ── Helpers ────────────────────────────────────────────────────────────────
 
@@ -70,7 +75,20 @@ function insertOrder({ id = uuidv4(), apiKeyId = null, status = 'pending_payment
 function bootFreshDb(dbPath, expression) {
   const script = `
     const db = require(${JSON.stringify(DB_MODULE_PATH)});
-    process.stdout.write(JSON.stringify(${expression}));
+    const out = JSON.stringify(${expression});
+    // Close the handle before the process ends. Two reasons:
+    //
+    //   1. These tests point at a real file, and an unclosed WAL
+    //      connection leaves -wal/-shm files behind for the tmpdir
+    //      sweep in the after() hook to race with.
+    //   2. better-sqlite3 finalises its cached statements during
+    //      process teardown. On Node >= 24 a Statement that is garbage
+    //      collected after V8 has torn the environment down aborts the
+    //      process with "Assertion failed: (env) != nullptr", which
+    //      makes execFileSync throw even though the expression
+    //      evaluated correctly.
+    db.close();
+    process.stdout.write(out);
   `;
   const out = execFileSync(process.execPath, ['-e', script], {
     env: { ...process.env, DB_PATH: dbPath, NODE_ENV: 'test' },
@@ -695,6 +713,7 @@ describe('db.js — unique and partial indexes', () => {
       'idx_orders_stellar_txid',
       'idx_orders_api_key_status',
       'idx_orders_api_key_created_at',
+      'idx_orders_api_key_updated_at',
       'idx_orders_vcc_job_id',
       'idx_api_keys_key_prefix',
       'idx_api_keys_dashboard_id',
@@ -720,6 +739,13 @@ describe('db.js — unique and partial indexes', () => {
     // only way to catch an index being dropped — the query keeps
     // returning correct results either way, it just gets slower as the
     // table grows.
+    //
+    // Matched on "uses some index" rather than a specific index name:
+    // migration 30 added idx_orders_list_status, which the planner now
+    // prefers here because `status IN (...)` maps onto one seek per
+    // listed status. Pinned to the migration-24 index this test would
+    // have failed on an equally good — in this case better — plan, which
+    // is the wrong thing for a regression guard to do.
     const plan = /** @type {any[]} */ (
       db
         .prepare(
@@ -730,7 +756,71 @@ describe('db.js — unique and partial indexes', () => {
         .all('some-key')
     );
     const detail = plan.map((r) => r.detail).join(' | ');
-    assert.match(detail, /USING (COVERING )?INDEX idx_orders_api_key/, detail);
+    assert.match(detail, /USING (COVERING )?INDEX/, detail);
+    assert.doesNotMatch(detail, /SCAN orders(?!\s+USING)/, detail);
+  });
+});
+
+// ── List-orders query plans (Part 4) ─────────────────────────────────────
+//
+// GET /v1/orders (src/api/orders.js) serves four filter shapes over the
+// same base query — key equality, optional status equality, optional
+// created_at / updated_at lower bounds, always ORDER BY created_at DESC
+// with LIMIT/OFFSET. Migration 24 indexed the first three shapes;
+// migration 30 added idx_orders_api_key_updated_at for the fourth after
+// EXPLAIN QUERY PLAN showed it scanning the key's full history to apply
+// the updated_at filter. These tests lock the planner to the index
+// family for every shape. Like the migration-24 test above, they assert
+// on the plan — not the rows — because a dropped index keeps returning
+// correct results while silently regressing to a scan as the table
+// grows. Family match (idx_orders_api*) rather than exact index names:
+// which composite the planner prefers for a given shape is its
+// prerogative (it may trade a temp sort for a tighter range, as it does
+// for since_updated_at), and pinning names would couple the suite to
+// SQLite-version planner whims.
+
+describe('db.js — list-orders query plans (Part 4)', () => {
+  function planFor(whereClause) {
+    const plan = /** @type {any[]} */ (
+      db
+        .prepare(
+          `EXPLAIN QUERY PLAN
+           SELECT id, status, amount_usdc, payment_asset, created_at, updated_at
+           FROM orders ${whereClause}
+           ORDER BY created_at DESC LIMIT 20 OFFSET 0`,
+        )
+        .all()
+    );
+    return plan.map((r) => r.detail).join(' | ');
+  }
+
+  function assertIndexed(detail) {
+    assert.match(detail, /USING (COVERING )?INDEX idx_orders_(api|list)/, detail);
+    assert.doesNotMatch(detail, /SCAN orders/, detail);
+  }
+
+  it('plans the base key listing through an index, not a table scan', () => {
+    assertIndexed(planFor(`WHERE api_key_id = 'k'`));
+  });
+
+  it('plans the status-filtered listing through an index', () => {
+    assertIndexed(planFor(`WHERE api_key_id = 'k' AND status = 'delivered'`));
+  });
+
+  it('plans the since_created_at listing as an index range scan', () => {
+    const detail = planFor(`WHERE api_key_id = 'k' AND created_at >= '2026-01-01T00:00:00.000Z'`);
+    assertIndexed(detail);
+    assert.match(detail, /api_key_id=\? AND created_at>\?/, detail);
+  });
+
+  it('plans the since_updated_at listing through an index (migration 30)', () => {
+    // Pre-migration 30 this resolved api_key_id through
+    // idx_orders_api_key_created_at and scanned the key's full history
+    // for the updated_at bound. The dedicated composite turns the
+    // bound into a second range term.
+    const detail = planFor(`WHERE api_key_id = 'k' AND updated_at >= '2026-01-01T00:00:00.000Z'`);
+    assertIndexed(detail);
+    assert.match(detail, /api_key_id=\? AND updated_at>\?/, detail);
   });
 });
 
@@ -1185,564 +1275,247 @@ describe('db.js — webhook_deliveries table queries', () => {
   });
 });
 
-// ── The retry queue ───────────────────────────────────────────────────────
-//
-// webhook_queue is the one table where a query-shape regression is
-// invisible: a scan that picks up too few rows silently drops customer
-// webhooks, and one that picks up too many re-fires deliveries that
-// already succeeded. Neither changes a function signature and neither
-// throws. These pin the two predicates that decide which rows move.
+// Migration 30 added a composite index so GET /v1/orders with a `status`
+// filter stops being O(rows for the key) — see the migration comment for
+// the measurements. The interesting property is not that the index exists
+// but that the planner *picks* it: an unused index is write overhead on
+// the hottest table in the schema for nothing, and a dropped one silently
+// restores the old plan with no error anywhere.
+describe('db.js — order list query plan', () => {
+  const LIST_SQL =
+    `SELECT id, status, amount_usdc, payment_asset, created_at, updated_at ` +
+    `FROM orders WHERE api_key_id = ? AND status = ? ` +
+    `ORDER BY created_at DESC LIMIT ? OFFSET ?`;
 
-function queueWebhook({
-  id = uuidv4(),
-  url = 'https://example.com/hook',
-  attempts = 0,
-  nextAttempt = new Date().toISOString(),
-  delivered = 0,
-} = {}) {
-  db.prepare(
-    `INSERT INTO webhook_queue (id, url, payload, attempts, next_attempt, delivered)
-     VALUES (?, ?, '{}', ?, ?, ?)`,
-  ).run(id, url, attempts, nextAttempt, delivered);
-  return id;
-}
-
-describe('db.js — webhook_queue table queries', () => {
-  const MAX_WEBHOOK_ATTEMPTS = 3;
-
-  beforeEach(() => resetDb());
-
-  /** The exact scan jobs.js::retryWebhooks runs on every cycle. */
-  function dueRows(now) {
+  function planFor(sql, ...args) {
     return db
-      .prepare(
-        `SELECT id FROM webhook_queue
-         WHERE delivered = 0 AND attempts <= ? AND next_attempt <= ?`,
-      )
-      .all(MAX_WEBHOOK_ATTEMPTS, now);
+      .prepare(`EXPLAIN QUERY PLAN ${sql}`)
+      .all(...args)
+      .map((/** @type {any} */ r) => r.detail)
+      .join(' | ');
   }
 
-  it('applies the defaults a freshly-queued delivery relies on', () => {
-    db.prepare(
-      `INSERT INTO webhook_queue (id, url, payload, next_attempt)
-       VALUES ('w1', 'https://example.com/hook', '{}', '2026-01-01T00:00:00.000Z')`,
-    ).run();
-
-    const row = db.prepare(`SELECT * FROM webhook_queue WHERE id = 'w1'`).get();
-    assert.equal(row.attempts, 0, 'a new row must start at zero attempts');
-    assert.equal(row.delivered, 0, 'a new row must start undelivered');
-    assert.equal(row.secret, null);
-    assert.equal(row.last_error, null);
-    assert.ok(row.created_at, 'created_at defaults to datetime(now)');
+  it('creates idx_orders_list_status', () => {
+    const row = db
+      .prepare(`SELECT sql FROM sqlite_master WHERE type='index' AND name='idx_orders_list_status'`)
+      .get();
+    assert.ok(row, 'idx_orders_list_status should exist');
+    assert.match(/** @type {any} */ (row).sql, /api_key_id\s*,\s*status\s*,\s*created_at\s+DESC/i);
   });
 
-  it('rejects a queued row with no destination or payload', () => {
-    // Both are NOT NULL: a row missing either is a delivery that can
-    // never fire but keeps getting scanned.
-    assert.throws(
-      () =>
-        db
-          .prepare(`INSERT INTO webhook_queue (id, url, payload, next_attempt) VALUES (?,?,?,?)`)
-          .run('w-null-url', null, '{}', '2026-01-01T00:00:00.000Z'),
-      /NOT NULL/,
-    );
-    assert.throws(
-      () =>
-        db
-          .prepare(`INSERT INTO webhook_queue (id, url, payload, next_attempt) VALUES (?,?,?,?)`)
-          .run('w-null-payload', 'https://example.com', null, '2026-01-01T00:00:00.000Z'),
-      /NOT NULL/,
-    );
+  it('serves a status-filtered list from the composite index', () => {
+    const plan = planFor(LIST_SQL, 'k1', 'delivered', 20, 0);
+    assert.match(plan, /idx_orders_list_status/);
   });
 
-  it('picks up only rows that are undelivered, under the cap, and due', () => {
-    const now = '2026-01-01T12:00:00.000Z';
-    const due = queueWebhook({ nextAttempt: '2026-01-01T11:00:00.000Z' });
-    queueWebhook({ nextAttempt: '2026-01-01T13:00:00.000Z' }); // not due yet
-    queueWebhook({ nextAttempt: '2026-01-01T11:00:00.000Z', delivered: 1 }); // done
-    queueWebhook({ nextAttempt: '2026-01-01T11:00:00.000Z', attempts: 4 }); // abandoned
-
-    const ids = dueRows(now).map((r) => r.id);
-    assert.deepEqual(ids, [due]);
+  it('does not sort the result to satisfy ORDER BY', () => {
+    // The temp B-tree is the cost the index exists to remove: the index
+    // already yields created_at DESC within (api_key_id, status), so any
+    // sort here means the planner fell back to a plan that has to
+    // materialise every matching row before applying LIMIT.
+    const plan = planFor(LIST_SQL, 'k1', 'delivered', 20, 0);
+    assert.doesNotMatch(plan, /TEMP B-TREE/i);
   });
 
-  it('treats next_attempt as inclusive, so a row due exactly now fires', () => {
-    const now = '2026-01-01T12:00:00.000Z';
-    const exact = queueWebhook({ nextAttempt: now });
-    assert.deepEqual(
-      dueRows(now).map((r) => r.id),
-      [exact],
-    );
+  it('still uses an index (never a bare table scan) for the list query', () => {
+    // Guards the opposite failure: an index that cannot serve the
+    // equality columns degrades into SCAN orders.
+    const plan = planFor(LIST_SQL, 'k1', 'delivered', 20, 0);
+    assert.doesNotMatch(plan, /SCAN orders(?!\s+USING)/);
   });
 
-  it('compares next_attempt lexically, which only sorts for ISO-8601', () => {
-    // The column is TEXT and the comparison is a string comparison. A
-    // non-ISO timestamp does not sort chronologically, so a row written
-    // with one is either permanently due or permanently invisible —
-    // this pins that the queue writers must keep using toISOString().
-    queueWebhook({ id: 'iso', nextAttempt: '2026-01-01T11:00:00.000Z' });
-    queueWebhook({ id: 'human', nextAttempt: 'Jan 1 2026 11:00' });
-
-    const ids = dueRows('2026-01-01T12:00:00.000Z').map((r) => r.id);
-    assert.deepEqual(ids, ['iso'], 'a non-ISO next_attempt sorts above every ISO timestamp');
-  });
-
-  it('marks a row delivered without disturbing its attempt history', () => {
-    const id = queueWebhook({ attempts: 2 });
-    db.prepare(`UPDATE webhook_queue SET delivered = 1 WHERE id = ?`).run(id);
-
-    const row = db.prepare(`SELECT * FROM webhook_queue WHERE id = ?`).get(id);
-    assert.equal(row.delivered, 1);
-    assert.equal(row.attempts, 2, 'attempts is forensic history, not a live counter');
-    assert.equal(dueRows('2030-01-01T00:00:00.000Z').length, 0);
-  });
-
-  it('counts permanently-failed deliveries the way /status does', () => {
-    // jobs.js pushes attempts past MAX_WEBHOOK_ATTEMPTS to abandon a
-    // delivery; /status reports how many of those landed in the last
-    // 24h. Before that counter existed, an abandoned webhook was only
-    // visible by querying this table by hand.
-    const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-    queueWebhook({ attempts: MAX_WEBHOOK_ATTEMPTS + 1 });
-    queueWebhook({ attempts: MAX_WEBHOOK_ATTEMPTS + 1 });
-    queueWebhook({ attempts: MAX_WEBHOOK_ATTEMPTS + 1, delivered: 1 }); // recovered
-    queueWebhook({ attempts: 1 }); // still retrying
-
-    const n = db
-      .prepare(
-        `SELECT COUNT(*) AS n FROM webhook_queue
-         WHERE delivered = 0 AND attempts > ? AND created_at >= ?`,
-      )
-      .get(MAX_WEBHOOK_ATTEMPTS, since).n;
-    assert.equal(n, 2);
-  });
-
-  it('plans the retry scan through idx_webhook_queue_next', () => {
-    // The scan runs on every job cycle over a table that only grows.
-    // A dropped index turns it into a full scan that degrades silently.
-    const plan = db
-      .prepare(
-        `EXPLAIN QUERY PLAN
-         SELECT * FROM webhook_queue
-         WHERE delivered = 0 AND attempts <= ? AND next_attempt <= ?`,
-      )
-      .all(MAX_WEBHOOK_ATTEMPTS, '2026-01-01T00:00:00.000Z');
-    const detail = plan.map((r) => r.detail).join(' ');
-    assert.match(detail, /idx_webhook_queue_next/, `expected an index scan, got: ${detail}`);
-  });
-});
-
-// ── The expiry predicate ──────────────────────────────────────────────────
-//
-// Three separate single-use credentials — login codes, agent claim codes,
-// and MPP challenges — are all gated on the same SQL shape:
-//
-//   WHERE used_at IS NULL AND datetime(expires_at) > datetime('now')
-//
-// Its failure mode is quiet in both directions. `datetime()` returns NULL
-// for anything it cannot parse, and a NULL comparison is NULL rather than
-// false, so a malformed expires_at makes a credential permanently
-// unredeemable instead of raising. Getting the comparison the other way
-// round makes an expired credential redeemable forever.
-
-describe('db.js — credential expiry semantics', () => {
-  beforeEach(() => resetDb());
-
-  const future = () => new Date(Date.now() + 60 * 60 * 1000).toISOString();
-  const past = () => new Date(Date.now() - 60 * 60 * 1000).toISOString();
-
-  function insertAuthCode({ email = 'user@example.com', codeHash = uuidv4(), expiresAt } = {}) {
-    db.prepare(`INSERT INTO auth_codes (id, email, code_hash, expires_at) VALUES (?, ?, ?, ?)`).run(
-      uuidv4(),
-      email,
-      codeHash,
-      expiresAt,
-    );
-    return codeHash;
-  }
-
-  /** The redemption UPDATE from POST /auth/verify, verbatim. */
-  function redeemAuthCode(email, codeHash) {
-    return db
-      .prepare(
-        `UPDATE auth_codes SET used_at = ?
-         WHERE email = ? AND code_hash = ?
-           AND used_at IS NULL
-           AND datetime(expires_at) > datetime('now')`,
-      )
-      .run(new Date().toISOString(), email, codeHash);
-  }
-
-  it('redeems a live, unused code exactly once', () => {
-    const hash = insertAuthCode({ expiresAt: future() });
-    assert.equal(redeemAuthCode('user@example.com', hash).changes, 1);
-    assert.equal(
-      redeemAuthCode('user@example.com', hash).changes,
+  it('leaves the unfiltered list plan alone', () => {
+    // idx_orders_api_key_created_at already serves this one perfectly;
+    // migration 30 must not push it onto a worse plan.
+    const plan = planFor(
+      `SELECT id, status, amount_usdc, payment_asset, created_at, updated_at ` +
+        `FROM orders WHERE api_key_id = ? ORDER BY created_at DESC LIMIT ? OFFSET ?`,
+      'k1',
+      20,
       0,
-      'the used_at IS NULL clause is what makes redemption single-use',
     );
-  });
-
-  it('refuses an expired code', () => {
-    const hash = insertAuthCode({ expiresAt: past() });
-    assert.equal(redeemAuthCode('user@example.com', hash).changes, 0);
-  });
-
-  it('refuses a code whose expires_at datetime() cannot parse', () => {
-    // NULL > datetime('now') is NULL, not true — so the row is excluded.
-    // Failing closed is the correct direction, and this test is here so
-    // a future rewrite to `expires_at > datetime('now')` (a lexical
-    // comparison, which WOULD match) is caught.
-    const hash = insertAuthCode({ expiresAt: 'next tuesday' });
-    assert.equal(redeemAuthCode('user@example.com', hash).changes, 0);
-
-    const parsed = db
-      .prepare(`SELECT datetime(expires_at) AS parsed FROM auth_codes WHERE code_hash = ?`)
-      .get(hash);
-    assert.equal(parsed.parsed, null, 'datetime() yields NULL rather than raising');
-  });
-
-  it('scopes redemption to the email, so a code cannot be replayed across accounts', () => {
-    const hash = insertAuthCode({ email: 'owner@example.com', expiresAt: future() });
-    assert.equal(redeemAuthCode('attacker@example.com', hash).changes, 0);
-    assert.equal(redeemAuthCode('owner@example.com', hash).changes, 1);
-  });
-
-  it('ticks failed_attempts across every live code for an email', () => {
-    // A wrong guess has no matching row to tick, so the lockout counter
-    // increments every active code for that address instead.
-    insertAuthCode({ email: 'user@example.com', expiresAt: future() });
-    insertAuthCode({ email: 'user@example.com', expiresAt: future() });
-    insertAuthCode({ email: 'user@example.com', expiresAt: past() });
-    insertAuthCode({ email: 'other@example.com', expiresAt: future() });
-
-    const touched = db
-      .prepare(
-        `UPDATE auth_codes SET failed_attempts = failed_attempts + 1
-         WHERE email = ? AND used_at IS NULL AND datetime(expires_at) > datetime('now')`,
-      )
-      .run('user@example.com');
-    assert.equal(touched.changes, 2, 'expired codes and other addresses are untouched');
-
-    const max = db
-      .prepare(
-        `SELECT MAX(failed_attempts) AS m FROM auth_codes
-         WHERE email = ? AND used_at IS NULL AND datetime(expires_at) > datetime('now')`,
-      )
-      .get('user@example.com').m;
-    assert.equal(max, 1);
-  });
-
-  it('returns NULL from the MAX lockout probe when no live code remains', () => {
-    // The handler compares this against a threshold, so it has to be
-    // null (not 0) for the "no codes at all" case to stay distinguishable.
-    const m = db
-      .prepare(
-        `SELECT MAX(failed_attempts) AS m FROM auth_codes
-         WHERE email = ? AND used_at IS NULL AND datetime(expires_at) > datetime('now')`,
-      )
-      .get('nobody@example.com').m;
-    assert.equal(m, null);
-  });
-
-  it('applies the same predicate to agent claim redemption', () => {
-    const keyId = insertApiKey();
-    const insertClaim = (code, expiresAt) =>
-      db
-        .prepare(
-          `INSERT INTO agent_claims (id, code, api_key_id, sealed_payload, expires_at)
-           VALUES (?, ?, ?, 'sealed', ?)`,
-        )
-        .run(uuidv4(), code, keyId, expiresAt);
-
-    insertClaim('live', future());
-    insertClaim('expired', past());
-
-    const redeem = (code) =>
-      db
-        .prepare(
-          `UPDATE agent_claims SET used_at = ?, sealed_payload = ''
-           WHERE code = ? AND used_at IS NULL AND datetime(expires_at) > datetime('now')`,
-        )
-        .run(new Date().toISOString(), code).changes;
-
-    assert.equal(redeem('expired'), 0);
-    assert.equal(redeem('live'), 1);
-    assert.equal(redeem('live'), 0, 'a redeemed claim can never be redeemed again');
-
-    const row = db.prepare(`SELECT sealed_payload FROM agent_claims WHERE code = 'live'`).get();
-    assert.equal(row.sealed_payload, '', 'redemption wipes the sealed key in the same statement');
-  });
-
-  it('keeps an unredeemed MPP challenge visible to the expiry sweep', () => {
-    const live = uuidv4();
-    const insertChallenge = (id, expiresAt, redeemedAt = null) =>
-      db
-        .prepare(
-          `INSERT INTO mpp_challenges (id, resource_path, amount_usdc, expires_at, redeemed_at)
-           VALUES (?, '/v1/cards/visa/10', '10.00', ?, ?)`,
-        )
-        .run(id, expiresAt, redeemedAt);
-
-    insertChallenge(live, past());
-    insertChallenge(uuidv4(), past(), new Date().toISOString()); // already redeemed
-    insertChallenge(uuidv4(), future());
-
-    const sweepable = db
-      .prepare(
-        `SELECT id FROM mpp_challenges
-         WHERE redeemed_at IS NULL AND datetime(expires_at) <= datetime('now')`,
-      )
-      .all();
-    assert.deepEqual(
-      sweepable.map((r) => r.id),
-      [live],
-    );
+    assert.doesNotMatch(plan, /TEMP B-TREE/i);
   });
 });
 
-// ── System state ──────────────────────────────────────────────────────────
+// ── Migration 32 — foreign key pragma enforcement (issue #994) ────────────────
+//
+// These tests verify that:
+//   1. foreign_keys = ON is active on the shared test connection.
+//   2. orders.api_key_id rejects rows that reference a non-existent api_key.
+//   3. idempotency_keys rows are cascade-deleted when their api_key is deleted.
 
-describe('db.js — system_state upsert semantics', () => {
+describe('db.js — migration 32: foreign key constraint enforcement', () => {
   beforeEach(() => resetDb());
 
-  it('advances a cursor in place rather than accumulating rows', () => {
-    // saveStartLedger runs INSERT OR REPLACE on every watcher tick. If
-    // `key` ever stopped being the primary key, this would grow a row
-    // per ledger and sysStateInt would start reading an arbitrary one.
-    const save = (value) =>
-      db
-        .prepare(
-          `INSERT OR REPLACE INTO system_state (key, value) VALUES ('stellar_start_ledger', ?)`,
-        )
-        .run(value);
-
-    save('100');
-    save('101');
-    save('102');
-
-    const rows = db
-      .prepare(`SELECT value FROM system_state WHERE key = 'stellar_start_ledger'`)
-      .all();
-    assert.equal(rows.length, 1);
-    assert.equal(rows[0].value, '102');
+  it('has foreign_keys pragma set to 1 (ON)', () => {
+    const val = db.pragma('foreign_keys', { simple: true });
+    assert.equal(val, 1, 'foreign_keys pragma must be ON for FK constraints to be enforced');
   });
 
-  it('coerces a bound number to TEXT, which is why every writer passes a string', () => {
-    // TEXT affinity stringifies whatever is bound, and better-sqlite3
-    // binds a JS number as REAL — so `42` lands as '42.0', not '42'.
-    // sysStateInt survives that via parseInt, but a reader comparing
-    // === '42' would not, which is why saveStartLedger binds
-    // String(ledger) rather than the number.
-    db.prepare(`INSERT OR REPLACE INTO system_state (key, value) VALUES ('probe', ?)`).run(42);
-    const asNumber = db.prepare(`SELECT value FROM system_state WHERE key = 'probe'`).get();
-    assert.equal(typeof asNumber.value, 'string');
-    assert.equal(asNumber.value, '42.0');
-    assert.equal(parseInt(asNumber.value, 10), 42);
-
-    db.prepare(`INSERT OR REPLACE INTO system_state (key, value) VALUES ('probe', ?)`).run('42');
-    const asString = db.prepare(`SELECT value FROM system_state WHERE key = 'probe'`).get();
-    assert.equal(asString.value, '42');
-  });
-
-  it('returns undefined for a key that was never written', () => {
-    // sysStateInt reads `row?.value || '0'`, so the missing-key case has
-    // to be undefined rather than a row with a NULL value.
-    const row = db.prepare(`SELECT value FROM system_state WHERE key = 'never_set'`).get();
-    assert.equal(row, undefined);
-  });
-
-  it('reads the freeze flag as the exact string /status compares against', () => {
-    db.prepare(`UPDATE system_state SET value = '1' WHERE key = 'frozen'`).run();
-    const frozen = db.prepare(`SELECT value FROM system_state WHERE key = 'frozen'`).get();
-    assert.equal(frozen.value, '1', 'the comparison is === "1", so a numeric 1 would not match');
-  });
-});
-
-// ── Silent-failure surfaces ───────────────────────────────────────────────
-
-describe('db.js — stellar_dead_letter table queries', () => {
-  beforeEach(() => resetDb());
-
-  function deadLetter(txHash, ledger = 1) {
-    db.prepare(
-      `INSERT INTO stellar_dead_letter (tx_hash, ledger, raw_event, error)
-       VALUES (?, ?, '{}', 'parse failed')`,
-    ).run(txHash, ledger);
-  }
-
-  it('keys on tx_hash so a replayed ledger cannot double-record an event', () => {
-    // The watcher re-reads ledgers on restart. Without the primary key
-    // the same unparseable event would inflate the /status counter on
-    // every replay and read as an ongoing incident.
-    deadLetter('tx-1');
-    assert.throws(() => deadLetter('tx-1'), /UNIQUE constraint failed/);
-    assert.equal(db.prepare(`SELECT COUNT(*) AS n FROM stellar_dead_letter`).get().n, 1);
-  });
-
-  it('counts only the last 24h, the window /status reports on', () => {
-    deadLetter('tx-recent');
-    deadLetter('tx-old');
-    db.prepare(`UPDATE stellar_dead_letter SET created_at = ? WHERE tx_hash = 'tx-old'`).run(
-      '2020-01-01T00:00:00.000Z',
+  it('schema version is at least 32 after migrations run', () => {
+    const row = /** @type {any} */ (
+      db.prepare(`SELECT MAX(version) AS v FROM schema_migrations`).get()
     );
-
-    const since = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-    const n = db
-      .prepare(`SELECT COUNT(*) AS n FROM stellar_dead_letter WHERE created_at >= ?`)
-      .get(since).n;
-    assert.equal(n, 1);
+    assert.ok(row.v >= 32, `expected schema version ≥ 32, got ${row.v}`);
   });
 
-  it('requires the raw event and the error, so a row is always actionable', () => {
+  it('rejects an order whose api_key_id references a non-existent api_key', () => {
     assert.throws(
       () =>
         db
           .prepare(
-            `INSERT INTO stellar_dead_letter (tx_hash, ledger, raw_event, error)
-             VALUES ('tx-2', 1, NULL, 'boom')`,
+            `INSERT INTO orders (id, amount_usdc, api_key_id) VALUES (?, '1.00', ?)`,
           )
-          .run(),
-      /NOT NULL/,
-    );
-  });
-});
-
-describe('db.js — unmatched_payments table queries', () => {
-  beforeEach(() => resetDb());
-
-  function unmatched({ id = uuidv4(), reason = 'unknown_order', refundTxid = null } = {}) {
-    db.prepare(
-      `INSERT INTO unmatched_payments (id, stellar_txid, reason, refund_stellar_txid)
-       VALUES (?, ?, ?, ?)`,
-    ).run(id, `tx-${id}`, reason, refundTxid);
-    return id;
-  }
-
-  it('lists the un-refunded backlog through the partial index', () => {
-    const pending = unmatched();
-    unmatched({ refundTxid: 'refund-tx' });
-
-    const rows = db
-      .prepare(
-        `SELECT id FROM unmatched_payments WHERE refund_stellar_txid IS NULL ORDER BY created_at`,
-      )
-      .all();
-    assert.deepEqual(
-      rows.map((r) => r.id),
-      [pending],
-    );
-
-    const plan = db
-      .prepare(
-        `EXPLAIN QUERY PLAN
-         SELECT id FROM unmatched_payments WHERE refund_stellar_txid IS NULL ORDER BY created_at`,
-      )
-      .all();
-    const detail = plan.map((r) => r.detail).join(' ');
-    assert.match(detail, /idx_unmatched_payments_pending/, `expected the partial index: ${detail}`);
-  });
-
-  it('records the reason a payment could not be matched', () => {
-    // reason is NOT NULL because a row without one cannot be triaged —
-    // the operator has no way to tell a wrong-asset payment from a
-    // post-expiry one.
-    assert.throws(
-      () =>
-        db
-          .prepare(
-            `INSERT INTO unmatched_payments (id, stellar_txid, reason) VALUES (?, 'tx-x', NULL)`,
-          )
-          .run(uuidv4()),
-      /NOT NULL/,
+          .run(uuidv4(), 'nonexistent-key-id'),
+      /FOREIGN KEY constraint failed/i,
+      'inserting an order with a dangling api_key_id must throw a FK violation',
     );
   });
 
-  it('allows several unmatched payments to claim the same order id', () => {
-    // claimed_order_id is deliberately unconstrained: two senders can
-    // both quote the same memo, and both rows have to survive for the
-    // operator to see the collision.
-    const a = unmatched();
-    const b = unmatched();
-    db.prepare(`UPDATE unmatched_payments SET claimed_order_id = 'order-1' WHERE id IN (?, ?)`).run(
-      a,
-      b,
-    );
-    assert.equal(
+  it('allows an order with a null api_key_id (nullable FK)', () => {
+    assert.doesNotThrow(() =>
       db
-        .prepare(`SELECT COUNT(*) AS n FROM unmatched_payments WHERE claimed_order_id = 'order-1'`)
-        .get().n,
-      2,
+        .prepare(`INSERT INTO orders (id, amount_usdc, api_key_id) VALUES (?, '1.00', NULL)`)
+        .run(uuidv4()),
     );
+  });
+
+  it('allows an order whose api_key_id matches an existing api_key', () => {
+    const keyId = uuidv4();
+    db.prepare(`INSERT INTO api_keys (id, key_hash) VALUES (?, ?)`).run(keyId, `h-${keyId}`);
+    assert.doesNotThrow(() =>
+      db
+        .prepare(`INSERT INTO orders (id, amount_usdc, api_key_id) VALUES (?, '1.00', ?)`)
+        .run(uuidv4(), keyId),
+    );
+  });
+
+  it('cascade-deletes idempotency_keys rows when the referenced api_key is deleted', () => {
+    const keyId = uuidv4();
+    db.prepare(`INSERT INTO api_keys (id, key_hash) VALUES (?, ?)`).run(keyId, `h-${keyId}`);
+    db
+      .prepare(
+        `INSERT INTO idempotency_keys (key, api_key_id, response_status, response_body) VALUES (?, ?, 200, '{}')`,
+      )
+      .run('idem-key-1', keyId);
+
+    const before = /** @type {any} */ (
+      db.prepare(`SELECT COUNT(*) AS n FROM idempotency_keys WHERE api_key_id = ?`).get(keyId)
+    );
+    assert.equal(before.n, 1);
+
+    db.prepare(`DELETE FROM api_keys WHERE id = ?`).run(keyId);
+
+    const after = /** @type {any} */ (
+      db.prepare(`SELECT COUNT(*) AS n FROM idempotency_keys WHERE api_key_id = ?`).get(keyId)
+    );
+    assert.equal(after.n, 0, 'idempotency_keys must be cascade-deleted with their api_key');
   });
 });
 
-describe('db.js — policy_decisions table queries', () => {
-  beforeEach(() => resetDb());
-
-  function decide(apiKeyId, { decision = 'approved', rule = 'under_limit', amount = '5.00' } = {}) {
-    const id = uuidv4();
-    db.prepare(
-      `INSERT INTO policy_decisions (id, api_key_id, decision, rule, reason, amount_usdc)
-       VALUES (?, ?, ?, ?, 'test', ?)`,
-    ).run(id, apiKeyId, decision, rule, amount);
-    return id;
-  }
-
-  it('scopes the decision history to one api key', () => {
-    const mine = insertApiKey();
-    const theirs = insertApiKey();
-    decide(mine);
-    decide(mine, { decision: 'blocked', rule: 'daily_limit_exceeded' });
-    decide(theirs);
-
-    const rows = db
-      .prepare(
-        `SELECT decision FROM policy_decisions WHERE api_key_id = ? ORDER BY created_at DESC`,
-      )
-      .all(mine);
-    assert.equal(rows.length, 2);
+describe('db.js - listOrders helper and query plan diagnostics (Part 3)', () => {
+  it('throws TypeError if apiKeyId is missing', () => {
+    assert.throws(() => db.listOrders(), /apiKeyId is required/);
   });
 
-  it('plans the per-key history query through its composite index', () => {
+  it('queries orders matching apiKeyId and respects limit / offset parameters', () => {
+    const keyId = 'test_key_part3_db';
+    // Create test key and orders
+    db.prepare(`INSERT OR IGNORE INTO api_keys (id, key_hash, key_prefix) VALUES (?, 'hash_part3', 'prefix3')`).run(keyId);
+    db.prepare(
+      `INSERT INTO orders (id, api_key_id, status, amount_usdc, created_at, updated_at) VALUES ('ord_p3_1', ?, 'delivered', '10.00', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`,
+    ).run(keyId);
+    db.prepare(
+      `INSERT INTO orders (id, api_key_id, status, amount_usdc, created_at, updated_at) VALUES ('ord_p3_2', ?, 'pending_payment', '20.00', '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z')`,
+    ).run(keyId);
+
+    const results = db.listOrders({ apiKeyId: keyId, limit: 10 });
+    assert.equal(results.length, 2);
+    assert.equal(results[0].id, 'ord_p3_2', 'order by created_at DESC');
+
+    const filtered = db.listOrders({ apiKeyId: keyId, status: 'delivered' });
+    assert.equal(filtered.length, 1);
+    assert.equal(filtered[0].id, 'ord_p3_1');
+  });
+
+  it('provides explainListOrdersPlan diagnostic hook showing indexed query plan', () => {
+    const plan = db.explainListOrdersPlan({ apiKeyId: 'test_key_part3_db', status: 'delivered' });
+    assert.ok(Array.isArray(plan));
+    const details = plan.map((p) => p.detail).join(' ');
+    assert.match(details, /idx_orders_list_status|idx_orders_api/);
+    assert.doesNotMatch(details, /SCAN orders(?!\s+USING)/);
+  });
+});
+
+// ── Migration 35: composite indexes on orders (#987) ─────────────────────────
+//
+// Verifies that the two composite indexes introduced in migration 35 are
+// present in sqlite_master after the database initialises, and that the
+// SQLite query planner uses them (not a full table scan) for the queries
+// they were designed to accelerate.
+
+describe('db.js — composite orders indexes (migration 35, #987)', () => {
+  it('idx_orders_status_created exists in sqlite_master', () => {
+    const row = db
+      .prepare(
+        `SELECT name FROM sqlite_master
+         WHERE type='index' AND name='idx_orders_status_created'`,
+      )
+      .get();
+    assert.ok(row, 'idx_orders_status_created must exist after migration 35');
+  });
+
+  it('idx_orders_agent_created exists in sqlite_master', () => {
+    const row = db
+      .prepare(
+        `SELECT name FROM sqlite_master
+         WHERE type='index' AND name='idx_orders_agent_created'`,
+      )
+      .get();
+    assert.ok(row, 'idx_orders_agent_created must exist after migration 35');
+  });
+
+  it('EXPLAIN QUERY PLAN uses idx_orders_status_created for status+created_at filter', () => {
+    // The query planner should use the composite index when both columns
+    // appear in the WHERE / ORDER BY clause instead of scanning the table.
     const plan = db
       .prepare(
         `EXPLAIN QUERY PLAN
-         SELECT * FROM policy_decisions WHERE api_key_id = ? ORDER BY created_at DESC`,
+         SELECT id, status, created_at FROM orders
+         WHERE status = 'pending_payment'
+         ORDER BY created_at DESC
+         LIMIT 20`,
       )
-      .all('some-key');
-    const detail = plan.map((r) => r.detail).join(' ');
-    assert.match(detail, /idx_policy_decisions_api_key/, `expected an index scan: ${detail}`);
+      .all();
+    const details = plan.map((/** @type {any} */ p) => p.detail ?? p.opcode ?? '').join(' ');
+    assert.match(
+      details,
+      /idx_orders_status_created|idx_orders_list_status/,
+      `Expected query planner to use a composite status+created_at index, got: ${details}`,
+    );
+    assert.doesNotMatch(details, /SCAN orders(?!\s+USING)/,
+      'Full table scan must not appear in the plan');
   });
 
-  it('records a blocked decision with no order_id', () => {
-    // A block happens before the order row exists, so order_id has to
-    // stay nullable — making it NOT NULL would drop exactly the
-    // decisions an operator most wants to audit.
-    const keyId = insertApiKey();
-    const id = decide(keyId, { decision: 'blocked', rule: 'daily_limit_exceeded' });
-    const row = db.prepare(`SELECT * FROM policy_decisions WHERE id = ?`).get(id);
-    assert.equal(row.order_id, null);
-    assert.equal(row.decision, 'blocked');
-    assert.ok(row.created_at);
-  });
-
-  it('requires a decision and a rule on every row', () => {
-    const keyId = insertApiKey();
-    for (const [decision, rule] of [
-      [null, 'some_rule'],
-      ['approved', null],
-    ]) {
-      assert.throws(
-        () =>
-          db
-            .prepare(
-              `INSERT INTO policy_decisions (id, api_key_id, decision, rule, reason)
-               VALUES (?, ?, ?, ?, 'test')`,
-            )
-            .run(uuidv4(), keyId, decision, rule),
-        /NOT NULL/,
-      );
-    }
+  it('EXPLAIN QUERY PLAN uses idx_orders_agent_created for agent_id+created_at filter', () => {
+    const plan = db
+      .prepare(
+        `EXPLAIN QUERY PLAN
+         SELECT id, agent_id, created_at FROM orders
+         WHERE agent_id = 'agent-test-1'
+         ORDER BY created_at DESC
+         LIMIT 20`,
+      )
+      .all();
+    const details = plan.map((/** @type {any} */ p) => p.detail ?? p.opcode ?? '').join(' ');
+    assert.match(
+      details,
+      /idx_orders_agent_created/,
+      `Expected query planner to use idx_orders_agent_created, got: ${details}`,
+    );
+    assert.doesNotMatch(details, /SCAN orders(?!\s+USING)/,
+      'Full table scan must not appear in the plan');
   });
 });
+

@@ -7,7 +7,7 @@
 const { Router } = require('express');
 const { z } = require('zod');
 const { rateLimit, ipKeyGenerator } = require('express-rate-limit');
-const { StrKey } = require('@stellar/stellar-sdk');
+const { validate, boundedString, stellarPublicKey } = require('../lib/validate');
 const db = require('../db');
 const { validate } = require('../lib/validate');
 
@@ -112,6 +112,87 @@ const agentStatusLimiter = rateLimit({
 router.post('/agent/status', agentStatusLimiter, validateAgentStatus, (req, res) => {
   const { emit: emitBusEvent } = require('../lib/event-bus');
   const { state, wallet_public_key, detail } = req.body;
+
+// ── Request schema ──────────────────────────────────────────────────────────
+//
+// The agent posts lifecycle transitions; each field is optional but at
+// least one must be present — a body of {} is an empty report that
+// previously 400'd as nothing_to_update and must keep doing so. The
+// declaration order is load-bearing: Zod surfaces the first issue and
+// the middleware maps it through the errorCodes map below, so a request
+// that is wrong in several ways still gets the same error the sequential
+// guards returned. An issue with no path (the all-fields-missing refine)
+// falls through to defaultErrorCode.
+
+const AGENT_STATES = ['initializing', 'awaiting_funding', 'funded'];
+
+// `null` is meaningful on wallet_public_key and detail — "clear it" —
+// which is why those fields are `.nullable()` as well as optional.
+// Absent, null and the three whitelisted states cover every variant the
+// handler knows how to store.
+const AgentStatusBody = z
+  .object({
+    state: z
+      .unknown()
+      .optional()
+      .superRefine((value, ctx) => {
+        if (value === undefined) return;
+        if (typeof value !== 'string' || !AGENT_STATES.includes(value)) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            message: `state must be one of: ${AGENT_STATES.join(', ')} (the 'minted' and 'active' states are derived automatically from activity)`,
+          });
+        }
+      }),
+    // F2-agent-status: StrKey checksum enforcement lives in the shared
+    // stellarPublicKey primitive (lib/validate.js) — the old regex only
+    // checked the base32 shape and would accept a typo'd address with a
+    // wrong checksum, which stored silently and later blew up in the
+    // xlm-sender path. The schema fails at the write boundary instead.
+    wallet_public_key: stellarPublicKey(
+      'wallet_public_key must be a valid Stellar G-address (base32 + checksum)',
+    )
+      .nullable()
+      .optional(),
+    // detail is explicitly bounded at 500 chars. The previous handler
+    // silently sliced to 500; the shared bound turns that silent data
+    // loss into a loud 400 (agent_state_detail is a TEXT column, so the
+    // slice was the only cap).
+    detail: boundedString(
+      500,
+      'detail must be a string or null',
+      'detail must be at most 500 characters',
+    )
+      .nullable()
+      .optional(),
+  })
+  .passthrough()
+  .superRefine((body, ctx) => {
+    if (
+      body.state === undefined &&
+      body.wallet_public_key === undefined &&
+      body.detail === undefined
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'Provide at least one of: state, wallet_public_key, detail',
+      });
+    }
+  });
+
+const validateAgentStatusBody = validate({
+  body: AgentStatusBody,
+  errorCodes: {
+    state: 'invalid_state',
+    wallet_public_key: 'invalid_wallet_public_key',
+    detail: 'invalid_detail',
+  },
+  defaultErrorCode: 'nothing_to_update',
+});
+
+router.post('/agent/status', agentStatusLimiter, validateAgentStatusBody, (req, res) => {
+  const { emit: emitBusEvent } = require('../lib/event-bus');
+  const { state, wallet_public_key, detail } = req.body || {};
 
   const fields = [];
   const params = { id: req.apiKey.id, at: new Date().toISOString() };

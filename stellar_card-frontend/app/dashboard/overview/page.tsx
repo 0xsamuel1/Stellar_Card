@@ -11,12 +11,13 @@ import { KpiTile, KpiRow } from '../_ui/KpiTile';
 import { Card } from '../_ui/Card';
 import { Pill } from '../_ui/Pill';
 import { EmptyState } from '../_ui/EmptyState';
-import { SpendChart } from '../_ui/SpendChart';
+import { DynamicSpendChart } from '@/app/lib/dynamic-imports';
 import { OrderStatusPill } from '../_ui/OrderStatusPill';
 import { PageContainer } from '../_ui/PageContainer';
 import { PageHeader } from '../_ui/PageHeader';
-import { formatUsd, parseTimestamp, timeAgo, bucketSpendByDay } from '../_lib/format';
+import { formatUsd, parseTimestamp, timeAgo, bucketSpendByDay, computeTopMerchants } from '../_lib/format';
 import { IN_FLIGHT_ORDER_STATUSES } from '../_lib/constants';
+import { TopMerchantsCard } from '../_ui/TopMerchantsCard';
 
 export default function OverviewPage() {
   const { user, info, agents, orders } = useDashboard();
@@ -59,6 +60,8 @@ export default function OverviewPage() {
         return { id, label: agent?.label ?? null, spent };
       });
 
+    const topMerchants = computeTopMerchants(orders, now);
+
     return {
       spend24h,
       spend7d,
@@ -67,6 +70,7 @@ export default function OverviewPage() {
       inFlight,
       delivered7d: delivered7d.length,
       topAgents,
+      topMerchants,
     };
   }, [orders, agents, now]);
 
@@ -128,7 +132,7 @@ export default function OverviewPage() {
             </Link>
           }
         >
-          <SpendChart data={chartData} height={220} />
+          <DynamicSpendChart data={chartData} height={220} />
         </Card>
 
         {isPlatformOwner ? (
@@ -197,6 +201,8 @@ export default function OverviewPage() {
           </Card>
         )}
       </div>
+
+      <TopMerchantsCard merchants={stats.topMerchants} />
 
       <Card
         title="Recent activity"
